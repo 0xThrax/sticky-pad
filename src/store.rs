@@ -1,0 +1,324 @@
+//! Plain-file note storage: one Markdown file per note, newest first.
+//!
+//! There is no index file and no database. Order is file mtime, newest first.
+//! Saves are atomic: write a hidden `.name.tmp`, then rename over the note.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Note {
+    pub path: PathBuf,
+    pub body: String,
+    pub modified: SystemTime,
+}
+
+pub struct Store {
+    pub dir: PathBuf,
+    pub notes: Vec<Note>,
+}
+
+impl Store {
+    /// Create `dir` and `dir/.trash`, then load `*.md` newest first.
+    pub fn open(dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(dir.join(".trash"))?;
+        let mut notes = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "md") && path.is_file() {
+                let body = fs::read_to_string(&path).unwrap_or_default();
+                let modified = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                notes.push(Note {
+                    path,
+                    body,
+                    modified,
+                });
+            }
+        }
+        notes.sort_by(|a, b| b.modified.cmp(&a.modified));
+        Ok(Self { dir, notes })
+    }
+
+    /// Make an empty in-memory note at index 0. The file is written on the
+    /// first non-blank save, not here.
+    pub fn create(&mut self) -> usize {
+        let now = SystemTime::now();
+        let stem = self.unique_stem(&stamp(now));
+        let path = self.dir.join(format!("{stem}.md"));
+        self.notes.insert(
+            0,
+            Note {
+                path,
+                body: String::new(),
+                modified: now,
+            },
+        );
+        0
+    }
+
+    /// Atomically write `body` to note `ix`. A no-op when unchanged, and it
+    /// does not create a file for a blank note that has none yet.
+    pub fn save(&mut self, ix: usize, body: &str) -> io::Result<()> {
+        let note = &mut self.notes[ix];
+        if note.body == body {
+            return Ok(());
+        }
+        if body.trim().is_empty() && !note.path.exists() {
+            note.body = body.to_string();
+            note.modified = SystemTime::now();
+            return Ok(());
+        }
+        let name = note
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let tmp = self.dir.join(format!(".{name}.tmp"));
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, &note.path)?;
+        note.body = body.to_string();
+        note.modified = SystemTime::now();
+        Ok(())
+    }
+
+    /// Remove a blank note and its file. Returns whether it was removed.
+    pub fn prune_empty(&mut self, ix: usize) -> bool {
+        let note = &self.notes[ix];
+        if !note.body.trim().is_empty() {
+            return false;
+        }
+        let path = note.path.clone();
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        self.notes.remove(ix);
+        true
+    }
+
+    /// Move a note into `.trash/`, suffixing the name on collision.
+    pub fn trash(&mut self, ix: usize) -> io::Result<PathBuf> {
+        let trash = self.dir.join(".trash");
+        fs::create_dir_all(&trash)?;
+        let note = &self.notes[ix];
+        let name = note
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let target = if note.path.exists() {
+            let target = unused_path(&trash, &name);
+            fs::rename(&note.path, &target)?;
+            Some(target)
+        } else {
+            None
+        };
+        self.notes.remove(ix);
+        Ok(target.unwrap_or_else(|| trash.join(name)))
+    }
+
+    fn unique_stem(&self, base: &str) -> String {
+        let taken = |stem: &str| {
+            self.dir.join(format!("{stem}.md")).exists()
+                || self
+                    .notes
+                    .iter()
+                    .any(|n| n.path.file_stem().and_then(|s| s.to_str()) == Some(stem))
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        let mut n = 2;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !taken(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+}
+
+/// A free path in `dir` for `name`, adding `-2`, `-3`, ... before the extension.
+fn unused_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.to_string());
+    let ext = Path::new(name)
+        .extension()
+        .map(|s| s.to_string_lossy().to_string());
+    let mut n = 2;
+    loop {
+        let candidate = match &ext {
+            Some(ext) => format!("{stem}-{n}.{ext}"),
+            None => format!("{stem}-{n}"),
+        };
+        let path = dir.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC from a `SystemTime`.
+fn stamp(time: SystemTime) -> String {
+    let secs = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// Days since the Unix epoch to a civil `(year, month, day)` (Howard Hinnant).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tack-store-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn create_then_save_writes_file_atomically() {
+        let dir = temp_dir("t1");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        let path = store.notes[ix].path.clone();
+        store.save(ix, "hello\n").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello\n");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(!dir.join(format!(".{name}.tmp")).exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_orders_newest_first() {
+        let dir = temp_dir("t2");
+        for (name, secs) in [("a.md", 1_000u64), ("b.md", 3_000), ("c.md", 2_000)] {
+            let path = dir.join(name);
+            fs::write(&path, name).unwrap();
+            set_mtime(&path, secs);
+        }
+
+        let store = Store::open(dir.clone()).unwrap();
+        let names: Vec<String> = store
+            .notes
+            .iter()
+            .map(|n| n.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["b.md", "c.md", "a.md"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blank_note_is_pruned() {
+        let dir = temp_dir("t3");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        let path = store.notes[ix].path.clone();
+        store.save(ix, "content").unwrap();
+        assert!(path.exists());
+
+        store.save(ix, "  \n").unwrap();
+        assert!(store.prune_empty(ix));
+        assert!(!path.exists());
+        assert!(store.notes.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trash_moves_and_avoids_overwrite() {
+        let dir = temp_dir("t4");
+        let mut store = Store::open(dir.clone()).unwrap();
+
+        let a = store.create();
+        store.save(a, "a").unwrap();
+        let a_path = store.notes[a].path.clone();
+        store.trash(a).unwrap();
+
+        let b = store.create();
+        store.save(b, "b").unwrap();
+        let shared = a_path.file_name().unwrap().to_owned();
+        let renamed = dir.join(&shared);
+        fs::rename(&store.notes[b].path, &renamed).unwrap();
+        store.notes[b].path = renamed;
+        store.trash(b).unwrap();
+
+        let trash = dir.join(".trash");
+        let count = fs::read_dir(&trash)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "md")
+            })
+            .count();
+        assert_eq!(count, 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unique_names_on_same_second() {
+        let dir = temp_dir("t5");
+        let mut store = Store::open(dir.clone()).unwrap();
+        store.create();
+        store.create();
+        assert_eq!(store.notes.len(), 2);
+        assert_ne!(store.notes[0].path, store.notes[1].path);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

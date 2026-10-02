@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# tack-toggle: show, hide, or toggle the Tack sticky pad in Hyprland.
+#
+# All window operations use the Omarchy Lua dispatch shape (hl.dsp.*). The
+# legacy positional form, a bare word followed by an argument, fails under the
+# Lua config and is deliberately not used here.
+set -euo pipefail
+
+CLASS="tack"
+SPECIAL="special:tack"
+
+clients_json() {
+  hyprctl clients -j 2>/dev/null || true
+}
+
+find_window() {
+  clients_json \
+    | jq -r --arg c "$CLASS" 'map(select(.class == $c))[0].address // empty' 2>/dev/null || true
+}
+
+workspace_name() {
+  local addr="$1"
+  clients_json \
+    | jq -r --arg c "$CLASS" --arg a "$addr" \
+        'map(select(.class == $c and .address == $a))[0].workspace.name // empty' 2>/dev/null || true
+}
+
+is_pinned() {
+  local addr="$1"
+  clients_json \
+    | jq -r --arg c "$CLASS" --arg a "$addr" \
+        'map(select(.class == $c and .address == $a))[0].pinned // false' 2>/dev/null || true
+}
+
+active_address() {
+  hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' 2>/dev/null || true
+}
+
+active_workspace() {
+  hyprctl activeworkspace -j 2>/dev/null | jq -r '.id' 2>/dev/null || true
+}
+
+dispatch() {
+  hyprctl dispatch "$1" >/dev/null 2>&1 || true
+}
+
+show() {
+  local addr="$1" ws
+  ws="$(active_workspace)"
+  dispatch "hl.dsp.window.move({ window = \"address:${addr}\", workspace = \"${ws}\", follow = false })"
+  dispatch "hl.dsp.window.center({ window = \"address:${addr}\" })"
+  dispatch "hl.dsp.focus({ window = \"address:${addr}\" })"
+  dispatch "hl.dsp.window.alter_zorder({ window = \"address:${addr}\", mode = \"top\" })"
+}
+
+hide() {
+  local addr="$1"
+  if [ "$(is_pinned "$addr")" = "true" ]; then
+    dispatch "hl.dsp.window.pin({ window = \"address:${addr}\" })"
+  fi
+  dispatch "hl.dsp.window.move({ window = \"address:${addr}\", workspace = \"${SPECIAL}\", follow = false })"
+}
+
+launch() {
+  local bin="${TACK_BIN:-$HOME/.local/bin/tack}"
+  if [ ! -x "$bin" ]; then
+    bin="$(command -v tack 2>/dev/null || true)"
+  fi
+  [ -n "$bin" ] || return 1
+  setsid uwsm-app -- "$bin" >/dev/null 2>&1 &
+}
+
+main() {
+  local cmd="${1:-toggle}" addr
+  addr="$(find_window)"
+
+  if [ -z "$addr" ]; then
+    launch || return 0
+    local i
+    for i in $(seq 1 60); do
+      sleep 0.05
+      addr="$(find_window)"
+      [ -n "$addr" ] && break
+    done
+    [ -n "$addr" ] || return 0
+    show "$addr"
+    return 0
+  fi
+
+  case "$cmd" in
+    hide) hide "$addr" ;;
+    show) show "$addr" ;;
+    toggle)
+      local wsname
+      wsname="$(workspace_name "$addr")"
+      if [[ "$wsname" == special:* ]]; then
+        show "$addr"
+      elif [ "$(active_address)" = "$addr" ]; then
+        hide "$addr"
+      else
+        show "$addr"
+      fi
+      ;;
+    *)
+      printf 'usage: tack-toggle [show|hide|toggle]\n' >&2
+      return 2
+      ;;
+  esac
+}
+
+main "$@"
