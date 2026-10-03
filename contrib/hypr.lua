@@ -6,6 +6,12 @@
 
 -- bindings.lua
 -- SUPER + N is free in Omarchy defaults, so no unbind is needed.
+--
+-- `center = true` only centers the window when it is first mapped (at login or
+-- on a cold start). Super + N in `tack-toggle` centers the first show of a fresh
+-- window and then leaves it alone, so a position you choose sticks across later
+-- hide/show toggles. Move with SUPER + left-drag, resize with SUPER + right-drag
+-- (Omarchy's tiling.lua binds SUPER + mouse:272 / mouse:273).
 o.bind("SUPER + N", "Sticky pad", "/home/user/.local/bin/tack-toggle")
 o.window("tack", {
   tag = "-default-opacity",

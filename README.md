@@ -13,12 +13,19 @@ directory. Order is file mtime, newest first.
 | Key | Action |
 |---|---|
 | `SUPER+N` | show, hide (toggle), or focus the pad |
+| `SUPER`+left-drag | move the pad; the position sticks across hide/show |
+| `SUPER`+right-drag | resize the pad |
 | `Escape` | save and hide the pad |
 | `Ctrl+N` | new note |
 | `Ctrl+PageUp` | newer note |
 | `Ctrl+PageDown` | older note |
 | `Ctrl+Shift+D` | move the current note to `notes/.trash/` |
 | `Ctrl+Q` | save and quit |
+
+Move and resize reuse Omarchy's default float bindings (`SUPER + mouse:272` and
+`SUPER + mouse:273` in the stock `tiling.lua`); Tack adds no keys of its own. A
+moved pad keeps its place on every later `SUPER+N`; only a freshly launched pad
+is centered once.
 
 Each change autosaves after 300 ms of idle. Hide, quit, blur, and note switches
 save at once. A blank note is removed on hide or note switch.
@@ -47,8 +54,11 @@ hyprctl configerrors
 ```
 
 The window rule places every Tack window on `special:tack`, floating, centered,
-560x380. The autostart line starts the resident process at login; you can also
-launch `~/.local/bin/tack` by hand.
+560x380. `center = true` centers the window when it is first mapped; it does not
+re-center on later shows. `tack-toggle show` centers the first show of a fresh
+window (tracked by window address) and then leaves the pad where you put it, so
+moving it with `SUPER`+left-drag sticks. The autostart line starts the resident
+process at login; you can also launch `~/.local/bin/tack` by hand.
 
 ## Layout
 
@@ -58,7 +68,8 @@ src/main.rs        lock, data dir, store open, window options
 src/store.rs       notes: list, create, save (atomic), trash, prune_empty
 src/pad.rs         pad view: editor, current note, autosave, hide
 src/hide.rs        spawn `tack-toggle hide`, no-op outside Hyprland
-bin/tack-toggle    show/hide/toggle via Omarchy Lua dispatch (hl.dsp.*)
+bin/tack-toggle    show/hide/toggle via Omarchy Lua dispatch (hl.dsp.*),
+                   centering a fresh window once and keeping a moved position
 contrib/hypr.lua   operator snippets
 ```
 
@@ -77,6 +88,11 @@ Run these after the operator steps and an install:
 - L5 Press `SUPER+N` twice while the pad is focused. It hides, then shows.
 - L6 Kill the process with `pkill -x tack`. The last typed text is on disk.
 - L7 `hyprctl configerrors` prints nothing.
+- L8 Move the pad with `SUPER`+left-drag, press `SUPER+N` to hide, then
+  `SUPER+N` again. The pad reappears where you left it, not centered. Resize
+  with `SUPER`+right-drag still works.
+- L9 Quit with `Ctrl+Q`, then `SUPER+N` to relaunch. The fresh pad is centered
+  once.
 
 ## Test
 

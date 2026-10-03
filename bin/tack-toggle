@@ -8,6 +8,10 @@ set -euo pipefail
 
 CLASS="tack"
 SPECIAL="special:tack"
+# Remembers the last window address we centered. A fresh window (new address,
+# for example after a cold start) is centered once; the same window keeps
+# wherever the user dragged it across later show/hide toggles.
+CENTERED="${XDG_RUNTIME_DIR:-/tmp}/tack.centered"
 
 clients_json() {
   hyprctl clients -j 2>/dev/null || true
@@ -48,9 +52,21 @@ show() {
   local addr="$1" ws
   ws="$(active_workspace)"
   dispatch "hl.dsp.window.move({ window = \"address:${addr}\", workspace = \"${ws}\", follow = false })"
-  dispatch "hl.dsp.window.center({ window = \"address:${addr}\" })"
+  center_once "$addr"
   dispatch "hl.dsp.focus({ window = \"address:${addr}\" })"
   dispatch "hl.dsp.window.alter_zorder({ window = \"address:${addr}\", mode = \"top\" })"
+}
+
+# Center a window the first time it is shown, then leave it alone. The address
+# keys the memory, so a relaunched pad gets a fresh center while a pad the user
+# moved stays put on every later toggle.
+center_once() {
+  local addr="$1" last
+  last="$(cat "$CENTERED" 2>/dev/null || true)"
+  if [ "$last" != "$addr" ]; then
+    dispatch "hl.dsp.window.center({ window = \"address:${addr}\" })"
+    printf '%s' "$addr" >"$CENTERED" 2>/dev/null || true
+  fi
 }
 
 hide() {
