@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# tack-toggle: show, hide, or toggle the Tack sticky pad in Hyprland.
+# sticky-pad-toggle: show, hide, or toggle the Sticky Pad note in Hyprland.
 #
 # All window operations use the Omarchy Lua dispatch shape (hl.dsp.*). The
 # legacy positional form, a bare word followed by an argument, fails under the
 # Lua config and is deliberately not used here.
 set -euo pipefail
 
-CLASS="tack"
-SPECIAL="special:tack"
+CLASS="sticky-pad"
+SPECIAL="special:sticky-pad"
 # Remembers the last window address we centered. A fresh window (new address,
 # for example after a cold start) is centered once; the same window keeps
 # wherever the user dragged it across later show/hide toggles.
-CENTERED="${XDG_RUNTIME_DIR:-/tmp}/tack.centered"
+CENTERED="${XDG_RUNTIME_DIR:-/tmp}/sticky-pad.centered"
 
 clients_json() {
   hyprctl clients -j 2>/dev/null || true
@@ -78,9 +78,9 @@ hide() {
 }
 
 launch() {
-  local bin="${TACK_BIN:-$HOME/.local/bin/tack}"
+  local bin="${STICKY_PAD_BIN:-$HOME/.local/bin/sticky-pad}"
   if [ ! -x "$bin" ]; then
-    bin="$(command -v tack 2>/dev/null || true)"
+    bin="$(command -v sticky-pad 2>/dev/null || true)"
   fi
   [ -n "$bin" ] || return 1
   setsid uwsm-app -- "$bin" >/dev/null 2>&1 &
@@ -118,7 +118,7 @@ main() {
       fi
       ;;
     *)
-      printf 'usage: tack-toggle [show|hide|toggle]\n' >&2
+      printf 'usage: sticky-pad-toggle [show|hide|toggle]\n' >&2
       return 2
       ;;
   esac

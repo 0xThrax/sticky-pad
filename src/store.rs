@@ -210,7 +210,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "tack-store-{}-{name}",
+            "sticky-pad-store-{}-{name}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -318,6 +318,31 @@ mod tests {
         store.create();
         assert_eq!(store.notes.len(), 2);
         assert_ne!(store.notes[0].path, store.notes[1].path);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn markdown_bodies_round_trip_byte_for_byte() {
+        // The note file is the source of truth for the pad, so a body with
+        // formatting in it has to come back exactly as it was written.
+        const BODIES: [&str; 4] = [
+            "- **milk**\n- ==eggs==\n",
+            "a <u>sub</u> and a ==mark==\n",
+            "no heading yet\njust a line\n",
+            "trailing spaces   \n\n\n",
+        ];
+        let dir = temp_dir("t6");
+        for (n, body) in BODIES.iter().enumerate() {
+            let mut store = Store::open(dir.clone()).unwrap();
+            let ix = store.create();
+            store.save(ix, body).unwrap();
+            let path = store.notes[ix].path.clone();
+
+            let reopened = Store::open(dir.clone()).unwrap();
+            assert_eq!(reopened.notes[0].body, *body, "body {n} did not round-trip");
+            assert_eq!(fs::read_to_string(&path).unwrap(), *body);
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }

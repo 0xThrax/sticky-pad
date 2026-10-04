@@ -1,12 +1,14 @@
-//! Tack: a resident floating sticky-note pad for Hyprland.
+//! Sticky Pad: a resident floating sticky note for Hyprland.
 
 mod hide;
 mod pad;
+mod paths;
+mod preview;
 mod store;
+mod theme;
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::{Theme, ThemeMode};
@@ -14,7 +16,7 @@ use gpui_kit::*;
 
 fn main() {
     let dir = notes_dir();
-    let lock_path = lock_path();
+    let lock_path = paths::lock_path();
     let _lock = match acquire_lock(&lock_path) {
         Ok(Some(file)) => file,
         Ok(None) => {
@@ -22,7 +24,7 @@ fn main() {
             return;
         }
         Err(err) => {
-            eprintln!("tack: cannot lock {}: {err}", lock_path.display());
+            eprintln!("sticky-pad: cannot lock {}: {err}", lock_path.display());
             std::process::exit(1);
         }
     };
@@ -30,20 +32,21 @@ fn main() {
     let store = match store::Store::open(dir.clone()) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("tack: cannot read {}: {err}", dir.display());
+            eprintln!("sticky-pad: cannot read {}: {err}", dir.display());
             std::process::exit(1);
         }
     };
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::change(ThemeMode::Light, None, cx);
+        theme::apply(cx);
         pad::bind_keys(cx);
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(560.), px(380.)), cx)),
+            window_bounds: Some(WindowBounds::centered(size(px(560.), px(420.)), cx)),
             window_min_size: Some(size(px(280.), px(160.))),
-            app_id: Some("tack".into()),
+            app_id: Some(paths::APP_DIR.into()),
             focus: true,
             ..Default::default()
         };
@@ -62,30 +65,26 @@ fn main() {
     });
 }
 
-/// `TACK_DIR`, else `$XDG_DATA_HOME/tack/notes`, else `~/.local/share/tack/notes`.
+/// The notes directory, carrying the pre-rename `tack` notes over on first run.
+///
+/// An explicit `STICKY_PAD_DIR` or legacy `TACK_DIR` is the operator's choice of
+/// location, so neither is moved.
 fn notes_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TACK_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
+    let dir = paths::notes_dir();
+    if std::env::var_os("STICKY_PAD_DIR").is_some_and(|d| !d.is_empty())
+        || std::env::var_os("TACK_DIR").is_some_and(|d| !d.is_empty())
+    {
+        return dir;
     }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-        });
-    data.join("tack").join("notes")
-}
-
-/// `$XDG_RUNTIME_DIR/tack.lock`, else `/tmp/tack-$UID.lock`.
-fn lock_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir).join("tack.lock");
+    let legacy = paths::legacy_notes_dir();
+    match paths::migrate_notes(&legacy, &dir) {
+        Ok(migration) if migration.moved() => {
+            eprintln!("sticky-pad: moved notes from {}", legacy.display());
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("sticky-pad: could not move {}: {err}", legacy.display()),
     }
-    PathBuf::from(format!("/tmp/tack-{}.lock", uid()))
-}
-
-fn uid() -> u32 {
-    std::fs::metadata("/proc/self").map_or(0, |meta| meta.uid())
+    dir
 }
 
 /// Try to take the single-instance lock. `Some(file)` means acquired; `None`
@@ -107,7 +106,7 @@ fn acquire_lock(path: &Path) -> io::Result<Option<File>> {
 mod tests {
     #[test]
     fn second_instance_exits_zero() {
-        let path = std::env::temp_dir().join(format!("tack-lock-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sticky-pad-lock-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let first = super::acquire_lock(&path).unwrap();
