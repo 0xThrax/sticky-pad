@@ -3,15 +3,20 @@
 A resident floating sticky note for Omarchy/Hyprland. Press `SUPER+N` and type.
 Escape hides the pad; the process keeps running, so the next press is instant.
 
-The pad is a sheet of pale yellow paper with dark ink on it. Below the editor a
-live preview renders the note's basic Markdown: bullet lists, `**bold**`,
-`==highlight==`, and `<u>underline</u>`.
+The pad is a sheet of pale yellow paper with dark ink on it. It is one surface:
+the note itself. While you type, its basic Markdown renders inline, so
+`**bold**` and `_italic_` show as formatted text in the same place you edit,
+with the markers faded. A slim bar along the top applies the formats.
+
+Inline formats: `**bold**`, `_italic_` (or `*italic*`), `==highlight==`,
+`<u>underline</u>`, `~~strikethrough~~`, `# heading`, and `- `, `* `, `+ `, or
+`1. ` bullet lists.
 
 Notes are plain Markdown files, one per note, in
 `${XDG_DATA_HOME:-$HOME/.local/share}/sticky-pad/notes/`. `STICKY_PAD_DIR`
 overrides the directory, and the pre-rename `TACK_DIR` is still read. Order is
-file mtime, newest first. Note bodies are never rewritten: the editor holds the
-Markdown source and the preview only draws it.
+file mtime, newest first. Note bodies are never rewritten: the pad edits the
+Markdown source and only draws it formatted inline.
 
 ## Keys
 
@@ -25,16 +30,20 @@ Markdown source and the preview only draws it.
 | `Ctrl+PageUp` | newer note |
 | `Ctrl+PageDown` | older note |
 | `Ctrl+B` | bold the selection (`**text**`) |
+| `Ctrl+I` | italic the selection (`_text_`) |
 | `Ctrl+H` | highlight the selection (`==text==`) |
 | `Ctrl+U` | underline the selection (`<u>text</u>`) |
+| `Ctrl+Shift+X` | strikethrough the selection (`~~text~~`) |
 | `Ctrl+Shift+8` | bullet every selected line (`- text`) |
-| `Ctrl+E` | show or hide the preview |
+| `Ctrl+Shift+1` | heading every selected line (`# text`) |
 | `Ctrl+Shift+D` | move the current note to `notes/.trash/` |
 | `Ctrl+Q` | save and quit |
 
 Each format key is a toggle: press it on text that already carries the markers
 and the markers come back off. With nothing selected it inserts the markers and
-leaves the caret between them. Each format key saves at once.
+leaves the caret between them. Each format key saves at once. The formatting bar
+along the top has a control for each of these and applies the same toggle to the
+current selection.
 
 Move and resize reuse Omarchy's default float bindings (`SUPER + mouse:272` and
 `SUPER + mouse:273` in the stock `tiling.lua`); Sticky Pad adds no keys of its
@@ -113,8 +122,8 @@ Cargo.toml
 src/main.rs        lock, notes dir, migration, window options
 src/paths.rs       notes/lock paths and the one-time tack -> sticky-pad move
 src/store.rs       notes: list, create, save (atomic), trash, prune_empty
-src/pad.rs         pad view: editor, formats, preview, autosave, hide
-src/preview.rs     the Markdown subset the preview pane draws
+src/pad.rs         pad view: editor, format bar, inline runs, autosave, hide
+src/markdown.rs    the Markdown subset the pad draws inline, as byte ranges
 src/theme.rs       the yellow paper palette
 src/hide.rs        spawn `sticky-pad-toggle hide`, no-op outside Hyprland
 bin/sticky-pad-toggle    show/hide/toggle via Omarchy Lua dispatch (hl.dsp.*),
@@ -128,8 +137,8 @@ Run these after the operator steps and an install:
 
 - L1 Press `SUPER+N` with Sticky Pad not running. The pad appears within about
   1 s and accepts typing without a click.
-- L2 The pad is pale yellow with dark ink, and the preview pane under the editor
-  shows the note.
+- L2 The pad is pale yellow with dark ink, and a slim formatting bar sits above
+  the note.
 - L3 Press `Escape`. The pad disappears. `hyprctl clients -j` shows class
   `sticky-pad` on `special:sticky-pad`.
 - L4 Press `SUPER+N`. The pad appears on the current workspace and keystrokes go
@@ -137,11 +146,12 @@ Run these after the operator steps and an install:
 - L5 Switch to another workspace and press `SUPER+N`. The pad follows to that
   workspace.
 - L6 Press `SUPER+N` twice while the pad is focused. It hides, then shows.
-- L7 Type a line, select a word, press `Ctrl+B`. The preview shows it bold and the
-  note file holds `**word**`. Press `Ctrl+B` again and both markers come off.
-- L8 Press `Ctrl+H` and `Ctrl+U` on a word. The preview highlights and underlines
-  it. Press `Ctrl+Shift+8` to bullet the line.
-- L9 Press `Ctrl+E`. The preview hides and the editor takes the whole pad.
+- L7 Type a line, select a word, press `Ctrl+B`. The word shows bold inline and
+  the note file holds `**word**`. Press `Ctrl+B` again and both markers come off.
+- L8 Press `Ctrl+I`, `Ctrl+H`, and `Ctrl+U` on a word. The inline view shows it
+  italic, highlighted, and underlined. Press `Ctrl+Shift+8` to bullet the line.
+- L9 Click each formatting-bar control. It applies the same marker the matching
+  key does, the formatted note updates inline, and the file changes at once.
 - L10 Kill the process with `pkill -x sticky-pad`. The last typed text is on disk.
 - L11 `hyprctl configerrors` prints nothing.
 - L12 Move the pad with `SUPER`+left-drag, press `SUPER+N` to hide, then
@@ -160,9 +170,10 @@ cargo test
 
 The store tests cover list, create, atomic save, trash, prune, and a Markdown
 round-trip. The path tests cover every notes-directory source and the one-time
-`tack` migration. The preview tests cover each supported format, unmatched
-markers, and multi-byte text. The UI tests cover the keyboard loop, each format
-key, and the preview toggle. `cargo build --release` builds the resident binary.
+`tack` migration. The markdown tests cover each supported format, unmatched
+markers, nesting, and multi-byte text. The pad tests cover the inline style
+runs, the keyboard loop, each format key, and each format-bar control.
+`cargo build --release` builds the resident binary.
 
 ## Known gap
 

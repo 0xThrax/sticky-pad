@@ -1,9 +1,9 @@
 //! Sticky Pad: a resident floating sticky note for Hyprland.
 
 mod hide;
+mod markdown;
 mod pad;
 mod paths;
-mod preview;
 mod store;
 mod theme;
 

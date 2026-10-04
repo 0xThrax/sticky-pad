@@ -1,42 +1,61 @@
 //! The sticky pad: one resident editor, one visible note, autosave.
+//!
+//! The pad is a single editing surface, not a source pane over a preview pane.
+//! gpui-kit 0.7.0's `Textarea` paints one flat string with no per-range styling,
+//! so the note is edited through the code editor's run highlighter instead:
+//! [`markdown`] finds the markers and content ranges, and [`MarkdownHighlighter`]
+//! turns them into inline [`HighlightStyle`] runs. The note file stays plain
+//! Markdown, and the formatting bar writes the same markers the keys do.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::component::input::{InputEvent, Position, Textarea, TextareaState};
-use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{
+    Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputEvent,
+    InputHighlighter, InputHighlighterFactory, Position, Rope,
+};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::hide;
-use crate::preview::{self, INDENT_PX, Mark};
+use crate::markdown::{self, Mark, Parsed};
 use crate::store::Store;
 use crate::theme;
 
-actions!(sticky_pad, [
-    Bold,
-    Bullet,
-    Hide,
-    Highlight,
-    NewNote,
-    Newer,
-    Older,
-    TogglePreview,
-    TrashNote,
-    Underline,
-    Quit
-]);
+actions!(
+    sticky_pad,
+    [
+        Bold,
+        Bullet,
+        Heading,
+        Hide,
+        Highlight,
+        Italic,
+        NewNote,
+        Newer,
+        Older,
+        Quit,
+        Strikethrough,
+        TrashNote,
+        Underline
+    ]
+);
 
 pub const CONTEXT: &str = "sticky-pad";
 const SAVE_DELAY: Duration = Duration::from_millis(300);
-/// The list marker [`Bullet`] writes.
+/// The list marker the bullet toggle writes.
 const BULLET_PREFIX: &str = "- ";
+/// The heading marker the heading toggle writes.
+const HEADING_PREFIX: &str = "# ";
 
 /// The Markdown source for each inline format, as (open, close).
-const FORMATS: [(&str, &str); 3] = [
-    ("**", "**"),
-    ("==", "=="),
-    ("<u>", "</u>"),
-];
+const BOLD: (&str, &str) = ("**", "**");
+const ITALIC: (&str, &str) = ("_", "_");
+const UNDERLINE: (&str, &str) = ("<u>", "</u>");
+const HIGHLIGHT: (&str, &str) = ("==", "==");
+const STRIKETHROUGH: (&str, &str) = ("~~", "~~");
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -46,10 +65,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pagedown", Older, None),
         KeyBinding::new("ctrl-shift-d", TrashNote, None),
         KeyBinding::new("ctrl-b", Bold, None),
+        KeyBinding::new("ctrl-i", Italic, None),
         KeyBinding::new("ctrl-h", Highlight, None),
         KeyBinding::new("ctrl-u", Underline, None),
+        KeyBinding::new("ctrl-shift-x", Strikethrough, None),
         KeyBinding::new("ctrl-shift-8", Bullet, None),
-        KeyBinding::new("ctrl-e", TogglePreview, None),
+        KeyBinding::new("ctrl-shift-1", Heading, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
@@ -66,10 +87,8 @@ pub struct Pad {
     /// Index into `store.notes` of the visible note.
     current: usize,
     save_state: SaveState,
-    /// Whether the formatted preview sits under the editor.
-    preview: bool,
     focus_handle: FocusHandle,
-    editor: Entity<TextareaState>,
+    editor: Entity<EditorState>,
     save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -79,7 +98,17 @@ impl Pad {
         if store.notes.is_empty() {
             store.create();
         }
-        let editor = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .line_number(false)
+                .folding(false)
+                .auto_close(false)
+                .smart_indent(false)
+                .searchable(false)
+                .language("markdown");
+            state.set_highlighter_factory(markdown_highlighter_factory(), cx);
+            state
+        });
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor_event),
             cx.on_release(|this, cx| this.flush_current(cx)),
@@ -88,27 +117,24 @@ impl Pad {
             store,
             current: 0,
             save_state: SaveState::Clean,
-            preview: true,
             focus_handle: cx.focus_handle(),
             editor,
             save_task: None,
             _subscriptions: subscriptions,
         };
         this.load(0, window, cx);
-        this._subscriptions.push(cx.observe_window_activation(
-            window,
-            |this, window, cx| {
+        this._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.focus_end(window, cx);
                 }
-            },
-        ));
+            }));
         this
     }
 
     fn on_editor_event(
         &mut self,
-        _: &Entity<TextareaState>,
+        _: &Entity<EditorState>,
         event: &InputEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
@@ -224,11 +250,6 @@ impl Pad {
         cx.quit();
     }
 
-    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview = !self.preview;
-        cx.notify();
-    }
-
     /// Wrap the selection in `open..close`, or unwrap it when already wrapped.
     ///
     /// An empty selection inserts the pair and leaves the caret between them, so
@@ -263,8 +284,8 @@ impl Pad {
         self.save_now(cx);
     }
 
-    /// Add or remove a list marker on every line the selection touches.
-    fn toggle_bullet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Add or remove a line marker on every line the selection touches.
+    fn toggle_lines(&mut self, prefix: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self.editor.clone();
         editor.update(cx, |editor, cx| {
             let text = editor.value().to_string();
@@ -272,14 +293,14 @@ impl Pad {
             let region = line_region(&text, caret.clone());
             let replacement: String = text[region.clone()]
                 .split('\n')
-                .map(toggle_bullet_line)
+                .map(|line| toggle_line(line, prefix))
                 .collect::<Vec<_>>()
                 .join("\n");
             // The rewritten text is the untouched head, the replacement, and the
             // untouched tail, so its length is known before the edit lands.
             let new_len = region.start + replacement.len() + text.len() - region.end;
-            let start = remap_offset(&text, region.clone(), caret.start, new_len);
-            let end = remap_offset(&text, region.clone(), caret.end, new_len);
+            let start = remap_offset(&text, region.clone(), caret.start, new_len, prefix);
+            let end = remap_offset(&text, region.clone(), caret.end, new_len, prefix);
 
             editor.set_selected_range(region, cx);
             editor.replace(SharedString::from(replacement), window, cx);
@@ -287,29 +308,51 @@ impl Pad {
         });
         self.save_now(cx);
     }
+
+    fn toggle_bullet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_lines(BULLET_PREFIX, window, cx);
+    }
+
+    fn toggle_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_lines(HEADING_PREFIX, window, cx);
+    }
+
+    /// One labeled toolbar control. The caller attaches its click handler.
+    fn tool(label: &'static str, id: &'static str) -> Button {
+        Button::new(id).cursor_pointer().px_2().py_1().label(label)
+    }
 }
 
 /// Where `at` lands once every line in `region` has been through
-/// [`toggle_bullet_line`].
+/// [`toggle_line`].
 ///
 /// The line holds, and so does the column inside that line's text: a marker
 /// added at the front of a line pushes the text along with it and one taken off
 /// pulls it back, so a caret that pointed at a word still points at that word.
-fn remap_offset(text: &str, region: Range<usize>, at: usize, new_len: usize) -> usize {
+fn remap_offset(
+    text: &str,
+    region: Range<usize>,
+    at: usize,
+    new_len: usize,
+    prefix: &str,
+) -> usize {
     let line_start = text[..at].rfind('\n').map_or(region.start, |ix| ix + 1);
     let column = at - line_start;
     let before = &text[region.start..line_start];
-    let above: Vec<String> = before.split('\n').map(toggle_bullet_line).collect();
+    let above: Vec<String> = before
+        .split('\n')
+        .map(|line| toggle_line(line, prefix))
+        .collect();
     // `before` stops at a line start, so its last piece is the empty string in
     // front of this line. The lines above it keep their newlines.
-    let prefix = match above.len() {
+    let prefix_len = match above.len() {
         1 => 0,
         n => above[..n - 1].join("\n").len() + 1,
     };
     let content = text[line_start..].split('\n').next().unwrap_or_default();
-    let delta = toggle_bullet_line(content).len() as isize - content.len() as isize;
+    let delta = toggle_line(content, prefix).len() as isize - content.len() as isize;
     let column = (column as isize + delta).max(0) as usize;
-    (region.start + prefix + column).min(new_len)
+    (region.start + prefix_len + column).min(new_len)
 }
 
 /// The inner text of an already-wrapped run, or `None` when it needs wrapping.
@@ -322,12 +365,12 @@ fn unwrap<'a>(selected: &'a str, open: &str, close: &str) -> Option<&'a str> {
     (!inner.is_empty()).then_some(inner)
 }
 
-/// Add or remove the list marker on one line.
-fn toggle_bullet_line(line: &str) -> String {
-    if let Some(rest) = line.strip_prefix(BULLET_PREFIX) {
+/// Add or remove `prefix` on one line.
+fn toggle_line(line: &str, prefix: &str) -> String {
+    if let Some(rest) = line.strip_prefix(prefix) {
         rest.to_string()
     } else {
-        format!("{BULLET_PREFIX}{line}")
+        format!("{prefix}{line}")
     }
 }
 
@@ -346,13 +389,132 @@ fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
 
 /// Whole lines spanned by `range`, so a multi-line edit keeps its newlines.
 fn line_region(text: &str, range: Range<usize>) -> Range<usize> {
-    let start = text[..range.start]
-        .rfind('\n')
-        .map_or(0, |ix| ix + 1);
+    let start = text[..range.start].rfind('\n').map_or(0, |ix| ix + 1);
     let end = text[range.end..]
         .find('\n')
         .map_or(text.len(), |ix| range.end + ix);
     start..end
+}
+
+/// The factory the editor calls to build the inline run highlighter.
+fn markdown_highlighter_factory() -> InputHighlighterFactory {
+    Rc::new(|_| Some(Box::new(MarkdownHighlighter::default()) as Box<dyn InputHighlighter>))
+}
+
+/// Turns the parsed Markdown ranges into inline [`HighlightStyle`] runs.
+///
+/// The editor asks for the runs covering a span of visible lines. Parsing is a
+/// pure function of the text, cached on every edit by [`Self::update`].
+#[derive(Default)]
+struct MarkdownHighlighter {
+    source: String,
+    parsed: Parsed,
+}
+
+impl InputHighlighter for MarkdownHighlighter {
+    fn language(&self) -> SharedString {
+        "markdown".into()
+    }
+
+    fn update(
+        &mut self,
+        _edit: Option<InputEdit>,
+        text: &Rope,
+        _folding: bool,
+        _window: &mut Window,
+        _cx: &mut Context<EditorState>,
+    ) {
+        self.source = text.to_string();
+        self.parsed = markdown::parse(&self.source);
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        _resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        highlight_runs(&self.source, &self.parsed, range)
+    }
+
+    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
+/// Split `range` at every mark boundary and style each piece, so the runs come
+/// back ordered, non-overlapping, and covering exactly `range`.
+fn highlight_runs(
+    source: &str,
+    parsed: &Parsed,
+    range: &Range<usize>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let start = range.start.min(source.len());
+    let end = range.end.min(source.len());
+    if start >= end {
+        return Vec::new();
+    }
+
+    let mut cuts = vec![start, end];
+    for (span, _) in &parsed.content {
+        if span.start < end && span.end > start {
+            cuts.push(span.start.max(start));
+            cuts.push(span.end.min(end));
+        }
+    }
+    for span in &parsed.markers {
+        if span.start < end && span.end > start {
+            cuts.push(span.start.max(start));
+            cuts.push(span.end.min(end));
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut runs = Vec::with_capacity(cuts.len().saturating_sub(1));
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        if from >= to {
+            continue;
+        }
+        let mut style = HighlightStyle::default();
+        for (span, mark) in &parsed.content {
+            if span.start <= from && span.end >= to {
+                apply_mark(&mut style, *mark);
+            }
+        }
+        // Markers are applied last so their faded ink wins over a run's color.
+        if parsed
+            .markers
+            .iter()
+            .any(|span| span.start <= from && span.end >= to)
+        {
+            style.color = Some(theme::muted_ink());
+            style.fade_out = Some(0.6);
+        }
+        runs.push((from..to, style));
+    }
+    runs
+}
+
+/// Merge one Markdown format into a run's style.
+fn apply_mark(style: &mut HighlightStyle, mark: Mark) {
+    match mark {
+        Mark::Bold | Mark::Heading => style.font_weight = Some(FontWeight::BOLD),
+        Mark::Italic => style.font_style = Some(FontStyle::Italic),
+        Mark::Underline => {
+            style.underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            });
+        }
+        Mark::Highlight => style.background_color = Some(theme::highlight()),
+        Mark::Strikethrough => {
+            style.strikethrough = Some(StrikethroughStyle {
+                thickness: px(1.),
+                ..Default::default()
+            });
+        }
+    }
 }
 
 impl Focusable for Pad {
@@ -369,9 +531,49 @@ impl Render for Pad {
             SaveState::Pending => "editing",
             SaveState::Clean | SaveState::Saved => "saved",
         };
-        let body = self.editor.read(cx).value().to_string();
 
-        let pad = v_flex()
+        let toolbar = h_flex()
+            .flex_none()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(theme::rule())
+            .text_color(theme::muted_ink())
+            .child(Self::tool("B", "format-bold").font_bold().on_click(
+                cx.listener(|this, _, window, cx| this.format_selection(BOLD, window, cx)),
+            ))
+            .child(Self::tool("I", "format-italic").italic().on_click(
+                cx.listener(|this, _, window, cx| this.format_selection(ITALIC, window, cx)),
+            ))
+            .child(Self::tool("U", "format-underline").underline().on_click(
+                cx.listener(|this, _, window, cx| this.format_selection(UNDERLINE, window, cx)),
+            ))
+            .child(
+                Self::tool("S", "format-strikethrough")
+                    .line_through()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.format_selection(STRIKETHROUGH, window, cx)
+                    })),
+            )
+            .child(
+                Self::tool("==", "format-highlight")
+                    .bg(theme::highlight())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.format_selection(HIGHLIGHT, window, cx)
+                    })),
+            )
+            .child(
+                Self::tool("\u{2022}", "format-bullet")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_bullet(window, cx))),
+            )
+            .child(
+                Self::tool("H", "format-heading")
+                    .font_bold()
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_heading(window, cx))),
+            );
+
+        v_flex()
             .size_full()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
@@ -381,121 +583,50 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_note(window, cx)))
             .on_action(cx.listener(|this, _: &Newer, window, cx| this.switch(-1, window, cx)))
             .on_action(cx.listener(|this, _: &Older, window, cx| this.switch(1, window, cx)))
-            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &TrashNote, window, cx| this.trash_note(window, cx)))
             .on_action(
-                cx.listener(|this, _: &TrashNote, window, cx| this.trash_note(window, cx)),
+                cx.listener(|this, _: &Bold, window, cx| this.format_selection(BOLD, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &Bold, window, cx| {
-                this.format_selection(FORMATS[0], window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &Italic, window, cx| {
+                    this.format_selection(ITALIC, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &Highlight, window, cx| {
-                this.format_selection(FORMATS[1], window, cx)
+                this.format_selection(HIGHLIGHT, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Underline, window, cx| {
-                this.format_selection(FORMATS[2], window, cx)
+                this.format_selection(UNDERLINE, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &Bullet, window, cx| this.toggle_bullet(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &Strikethrough, window, cx| {
+                this.format_selection(STRIKETHROUGH, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Bullet, window, cx| this.toggle_bullet(window, cx)))
+            .on_action(cx.listener(|this, _: &Heading, window, cx| this.toggle_heading(window, cx)))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
-            .child(div().flex_1().min_h_0().p_4().child(
-                Textarea::new(&self.editor)
-                    .appearance(false)
-                    .h(relative(1.))
-                    .aria_label("Note"),
-            ));
-
-        let with_preview = if self.preview {
-            pad.child(preview_label()).child(preview_pane(&body))
-        } else {
-            pad
-        };
-
-        with_preview.child(
-            h_flex()
-                .flex_none()
-                .justify_between()
-                .px_4()
-                .py_2()
-                .text_size(px(12.))
-                .text_color(theme::muted_ink())
-                .child(format!("{position} / {count}"))
-                .child(label),
-        )
+            .child(toolbar)
+            .child(
+                div().flex_1().min_h_0().p_4().child(
+                    Editor::new(&self.editor)
+                        .appearance(false)
+                        .font_family(cx.theme().font_family.clone())
+                        .text_size(px(16.))
+                        .h(relative(1.))
+                        .aria_label("Note"),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .text_size(px(12.))
+                    .text_color(theme::muted_ink())
+                    .child(format!("{position} / {count}"))
+                    .child(label),
+            )
     }
-}
-
-/// The hairline and caption that separate the editor from the preview.
-fn preview_label() -> impl IntoElement {
-    h_flex()
-        .flex_none()
-        .gap_2()
-        .px_4()
-        .text_size(px(11.))
-        .text_color(theme::muted_ink())
-        .child("preview")
-        .child(h_flex().flex_1().h(px(1.)).bg(theme::rule()))
-}
-
-/// The formatted view of `body`: one styled line per source line.
-fn preview_pane(body: &str) -> impl IntoElement {
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .refine_style(&scroll_y())
-        .px_4()
-        .pb_3()
-        .text_size(px(14.))
-        .line_height(px(20.))
-        .text_color(theme::ink())
-        .children(preview::parse(body).into_iter().map(|line| {
-            div()
-                .pl(px(INDENT_PX * line.indent as f32))
-                .child(
-                    StyledText::new(line.text.clone())
-                        .with_highlights(mark_styles(line.marks)),
-                )
-        }))
-}
-
-/// Scroll on the y axis only.
-///
-/// gpui's `Div` implements `InteractiveElement`, which is where the
-/// `overflow_y_scroll` shorthand lives, but not `StatefulInteractiveElement`,
-/// which is where that shorthand is actually defined. Going through the style
-/// refinement reaches the same property.
-fn scroll_y() -> StyleRefinement {
-    let mut style = StyleRefinement::default();
-    style.overflow.y = Some(Overflow::Scroll);
-    style.overflow.x = Some(Overflow::Hidden);
-    style
-}
-
-/// The `HighlightStyle` for every marked range on a preview line.
-fn mark_styles(marks: Vec<(Range<usize>, Mark)>) -> Vec<(Range<usize>, HighlightStyle)> {
-    marks
-        .into_iter()
-        .map(|(range, mark)| {
-            let style = match mark {
-                Mark::Bold => HighlightStyle {
-                    font_weight: Some(FontWeight::BOLD),
-                    ..Default::default()
-                },
-                Mark::Highlight => HighlightStyle {
-                    background_color: Some(theme::highlight()),
-                    ..Default::default()
-                },
-                Mark::Underline => HighlightStyle {
-                    underline: Some(UnderlineStyle {
-                        thickness: px(1.),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            };
-            (range, style)
-        })
-        .collect()
 }
 
 /// Cursor position at the end of `text`.
@@ -523,16 +654,19 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Entity, TestAppContext, WindowBounds, WindowHandle, WindowOptions,
-        base::Root, px, size,
+        AppContext as _, Entity, FontWeight, TestAppContext, WindowBounds, WindowHandle,
+        WindowOptions, base::Root, px, size,
     };
 
     use super::{
-        BULLET_PREFIX, Bold, Bullet, FORMATS, Highlight, Pad, SAVE_DELAY, TogglePreview,
-        Underline, bind_keys, clamp_range, line_region, remap_offset, toggle_bullet_line, unwrap,
+        BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC,
+        Italic, Pad, SAVE_DELAY, STRIKETHROUGH, Strikethrough, UNDERLINE, Underline, bind_keys,
+        clamp_range, highlight_runs, line_region, markdown, remap_offset, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
+    use crate::markdown::Mark;
     use crate::store::Store;
+    use crate::theme;
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pad-{}-{name}", std::process::id()));
@@ -582,6 +716,12 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn click(window: WindowHandle<Root>, id: &'static str, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
     fn count(pad: &Entity<Pad>, cx: &mut TestAppContext) -> usize {
         pad.read_with(cx, |pad, _| pad.store.notes.len())
     }
@@ -595,9 +735,18 @@ mod tests {
     }
 
     /// Select `range` in the editor, the way a click-drag over the text would.
+    ///
+    /// `set_selected_range` is given an empty anchor then an end, not the whole
+    /// range at once: `move_to` slices its offset with a `Bias::Left` floor,
+    /// but ropey's floor returns the *length* for an in-bounds offset inside a
+    /// multi-byte character, so a single `set_selected_range` call lands on the
+    /// end of the note instead of the requested offset.
     fn select(pad: &Entity<Pad>, range: Range<usize>, cx: &mut TestAppContext) {
         pad.update(cx, |pad, cx| {
-            pad.editor.update(cx, |editor, cx| editor.set_selected_range(range, cx))
+            pad.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(range.start..range.start, cx);
+                editor.set_selected_range(range, cx);
+            })
         });
         cx.run_until_parked();
     }
@@ -751,7 +900,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn ctrl_h_and_ctrl_u_write_their_own_markers(cx: &mut TestAppContext) {
+    fn the_format_keys_write_their_own_markers(cx: &mut TestAppContext) {
         let dir = dir("t12");
         write_note(&dir, "new.md", "a b c", 2_000);
         let (window, pad) = open(cx, dir.clone());
@@ -764,7 +913,22 @@ mod tests {
         select(&pad, 6..7, cx);
         action(window, Underline, cx);
         assert_eq!(value(&pad, cx), "==a== <u>b</u> c");
-        assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "==a== <u>b</u> c");
+
+        let text = value(&pad, cx);
+        let c = text.find('c').unwrap();
+        select(&pad, c..c + 1, cx);
+        action(window, Italic, cx);
+        assert_eq!(value(&pad, cx), "==a== <u>b</u> _c_");
+
+        let text = value(&pad, cx);
+        let c = text.find('c').unwrap();
+        select(&pad, c..c + 1, cx);
+        action(window, Strikethrough, cx);
+        assert_eq!(value(&pad, cx), "==a== <u>b</u> _~~c~~_");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "==a== <u>b</u> _~~c~~_"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -780,7 +944,66 @@ mod tests {
         press(window, "ctrl-h", cx);
 
         assert_eq!(value(&pad, cx), "a====b", "both pairs land at the caret");
-        assert_eq!(selected(&pad, cx), 3..3, "the caret lands between the pairs");
+        assert_eq!(
+            selected(&pad, cx),
+            3..3,
+            "the caret lands between the pairs"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_i_wraps_the_selection(cx: &mut TestAppContext) {
+        let dir = dir("t13b");
+        write_note(&dir, "new.md", "a word here", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 2..6, cx);
+        press(window, "ctrl-i", cx);
+
+        assert_eq!(value(&pad, cx), "a _word_ here");
+        assert_eq!(selected(&pad, cx), 3..7, "the italic run stays picked");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_toolbar_applies_the_same_format_as_the_key(cx: &mut TestAppContext) {
+        let dir = dir("t13c");
+        write_note(&dir, "new.md", "buy milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 4..8, cx);
+        click(window, "format-bold", cx);
+
+        assert_eq!(value(&pad, cx), "buy **milk**");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "buy **milk**",
+            "a toolbar click saves at once, like the key does"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_heading_toggle_prefixes_every_selected_line(cx: &mut TestAppContext) {
+        let dir = dir("t13d");
+        write_note(&dir, "new.md", "milk\neggs", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 0..9, cx);
+        action(window, Heading, cx);
+
+        assert_eq!(value(&pad, cx), "# milk\n# eggs");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "# milk\n# eggs"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -796,8 +1019,15 @@ mod tests {
         action(window, Bullet, cx);
 
         assert_eq!(value(&pad, cx), "- milk\n- eggs");
-        assert_eq!(selected(&pad, cx), 2..13, "the selection still covers both words");
-        assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "- milk\n- eggs");
+        assert_eq!(
+            selected(&pad, cx),
+            2..13,
+            "the selection still covers both words"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "- milk\n- eggs"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -813,25 +1043,11 @@ mod tests {
         action(window, Bullet, cx);
 
         assert_eq!(value(&pad, cx), "milk");
-        assert_eq!(selected(&pad, cx), 0..4, "the selection follows the word it covered");
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn ctrl_e_toggles_the_preview(cx: &mut TestAppContext) {
-        let dir = dir("t16");
-        write_note(&dir, "new.md", "plain\n", 2_000);
-        let (window, pad) = open(cx, dir.clone());
-        cx.run_until_parked();
-        let on = pad.read_with(cx, |pad, _| pad.preview);
-        assert!(on, "the formatted view starts visible");
-
-        action(window, TogglePreview, cx);
-        assert!(!pad.read_with(cx, |pad, _| pad.preview));
-
-        action(window, TogglePreview, cx);
-        assert!(pad.read_with(cx, |pad, _| pad.preview));
+        assert_eq!(
+            selected(&pad, cx),
+            0..4,
+            "the selection follows the word it covered"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -845,51 +1061,113 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(value(&pad, cx), body, "the note file stays plain Markdown");
-        let lines = crate::preview::parse(body);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].marks.iter().any(|(_, mark)| *mark
-            == crate::preview::Mark::Bold));
+        let parsed = markdown::parse(body);
+        assert!(
+            parsed.content.iter().any(|(_, mark)| *mark == Mark::Bold),
+            "the inline view styles the bold run"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn typing_a_marker_parses_the_editor_text_for_inline_styles(cx: &mut TestAppContext) {
+        // The pad has no preview pane; the note is styled by the editor's run
+        // highlighter. Prove the editor holds the marker text and that the same
+        // text parses into the run that styles it, without a second surface.
+        let dir = dir("t18");
+        write_note(&dir, "new.md", "", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 0..0, cx);
+        action(window, Bold, cx);
+        type_text(window, "milk", cx);
+
+        let body = value(&pad, cx);
+        assert_eq!(body, "**milk**", "the file keeps plain Markdown");
+
+        let parsed = markdown::parse(&body);
+        let runs = highlight_runs(&body, &parsed, &(0..body.len()));
+        assert!(
+            runs.iter()
+                .any(|(_, style)| style.font_weight == Some(FontWeight::BOLD)),
+            "the bold run reaches the editor's highlighter"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn unwrap_only_strips_a_complete_pair() {
-        assert_eq!(unwrap("**milk**", "**", "**"), Some("milk"));
-        assert_eq!(unwrap("<u>x</u>", "<u>", "</u>"), Some("x"));
-        assert_eq!(unwrap("==x==", "==", "=="), Some("x"));
-        assert_eq!(unwrap("milk", "**", "**"), None);
-        assert_eq!(unwrap("****", "**", "**"), None, "an empty run is not a run");
-        assert_eq!(unwrap("<u></u>", "<u>", "</u>"), None);
-        assert_eq!(unwrap("", "**", "**"), None);
-        assert_eq!(unwrap("**milk", "**", "**"), None);
+        assert_eq!(unwrap("**milk**", BOLD.0, BOLD.1), Some("milk"));
+        assert_eq!(unwrap("<u>x</u>", UNDERLINE.0, UNDERLINE.1), Some("x"));
+        assert_eq!(unwrap("==x==", HIGHLIGHT.0, HIGHLIGHT.1), Some("x"));
+        assert_eq!(unwrap("~~x~~", STRIKETHROUGH.0, STRIKETHROUGH.1), Some("x"));
+        assert_eq!(unwrap("_x_", ITALIC.0, ITALIC.1), Some("x"));
+        assert_eq!(unwrap("milk", BOLD.0, BOLD.1), None);
+        assert_eq!(
+            unwrap("****", BOLD.0, BOLD.1),
+            None,
+            "an empty run is not a run"
+        );
+        assert_eq!(unwrap("<u></u>", UNDERLINE.0, UNDERLINE.1), None);
+        assert_eq!(unwrap("", BOLD.0, BOLD.1), None);
+        assert_eq!(unwrap("**milk", BOLD.0, BOLD.1), None);
     }
 
     #[test]
-    fn bullet_lines_toggle_one_marker_at_a_time() {
-        assert_eq!(toggle_bullet_line("milk"), "- milk");
-        assert_eq!(toggle_bullet_line("- milk"), "milk");
-        assert_eq!(toggle_bullet_line(""), "- ");
-        assert_eq!(toggle_bullet_line("  milk"), "-   milk", "indent is kept");
+    fn line_prefixes_toggle_one_marker_at_a_time() {
+        assert_eq!(toggle_line("milk", BULLET_PREFIX), "- milk");
+        assert_eq!(toggle_line("- milk", BULLET_PREFIX), "milk");
+        assert_eq!(toggle_line("", BULLET_PREFIX), "- ");
+        assert_eq!(
+            toggle_line("  milk", BULLET_PREFIX),
+            "-   milk",
+            "indent is kept"
+        );
+        assert_eq!(toggle_line("milk", HEADING_PREFIX), "# milk");
+        assert_eq!(toggle_line("# milk", HEADING_PREFIX), "milk");
         assert_eq!(BULLET_PREFIX, "- ");
+        assert_eq!(HEADING_PREFIX, "# ");
     }
 
     #[test]
     fn clamp_range_stays_inside_the_text_and_on_boundaries() {
         assert_eq!(clamp_range("hello", 0..99), 0..5);
         assert_eq!(clamp_range("hello", 9..12), 5..5);
-        assert_eq!(clamp_range("caf\u{e9}", 0..3), 0..3, "3 is before the e-acute");
+        assert_eq!(
+            clamp_range("caf\u{e9}", 0..3),
+            0..3,
+            "3 is before the e-acute"
+        );
         assert_eq!(clamp_range("caf\u{e9}", 0..4), 0..5, "4 splits the e-acute");
-        assert_eq!(clamp_range("caf\u{e9}", 4..4), 3..5, "a mid-char caret widens");
+        assert_eq!(
+            clamp_range("caf\u{e9}", 4..4),
+            3..5,
+            "a mid-char caret widens"
+        );
         assert_eq!(clamp_range("", 0..0), 0..0);
     }
 
     #[test]
     fn line_region_grows_to_whole_lines() {
         assert_eq!(line_region("a\nb\nc", 0..1), 0..1);
-        assert_eq!(line_region("a\nb\nc", 0..2), 0..3, "two lines, tail newline cut");
-        assert_eq!(line_region("a\nb\nc", 0..5), 0..5, "the last line has no newline");
-        assert_eq!(line_region("a\nb\nc", 2..2), 2..3, "an empty selection is a line");
+        assert_eq!(
+            line_region("a\nb\nc", 0..2),
+            0..3,
+            "two lines, tail newline cut"
+        );
+        assert_eq!(
+            line_region("a\nb\nc", 0..5),
+            0..5,
+            "the last line has no newline"
+        );
+        assert_eq!(
+            line_region("a\nb\nc", 2..2),
+            2..3,
+            "an empty selection is a line"
+        );
         assert_eq!(line_region("", 0..0), 0..0);
     }
 
@@ -897,13 +1175,19 @@ mod tests {
     fn a_caret_keeps_its_line_and_column_through_a_bullet_toggle() {
         // "milk" -> "- milk": the run that was 0..4 now sits at 2..6.
         let region = 0..4;
-        assert_eq!(remap_offset("milk", region.clone(), 0, 6), 2);
-        assert_eq!(remap_offset("milk", region.clone(), 4, 6), 6);
-        assert_eq!(remap_offset("milk", region.clone(), 2, 6), 4);
+        assert_eq!(remap_offset("milk", region.clone(), 0, 6, BULLET_PREFIX), 2);
+        assert_eq!(remap_offset("milk", region.clone(), 4, 6, BULLET_PREFIX), 6);
+        assert_eq!(remap_offset("milk", region.clone(), 2, 6, BULLET_PREFIX), 4);
         // "- milk" -> "milk": the marker goes, so the run comes back to 0..4.
         let region = 0..6;
-        assert_eq!(remap_offset("- milk", region.clone(), 2, 4), 0);
-        assert_eq!(remap_offset("- milk", region.clone(), 6, 4), 4);
+        assert_eq!(
+            remap_offset("- milk", region.clone(), 2, 4, BULLET_PREFIX),
+            0
+        );
+        assert_eq!(
+            remap_offset("- milk", region.clone(), 6, 4, BULLET_PREFIX),
+            4
+        );
     }
 
     #[test]
@@ -911,15 +1195,54 @@ mod tests {
         let text = "milk\neggs";
         let region = 0..9;
         let new_len = "- milk\n- eggs".len();
-        assert_eq!(remap_offset(text, region.clone(), 0, new_len), 2);
-        assert_eq!(remap_offset(text, region.clone(), 5, new_len), 9, "start of line 2");
-        assert_eq!(remap_offset(text, region, 9, new_len), new_len, "end of the block");
+        assert_eq!(
+            remap_offset(text, region.clone(), 0, new_len, BULLET_PREFIX),
+            2
+        );
+        assert_eq!(
+            remap_offset(text, region.clone(), 5, new_len, BULLET_PREFIX),
+            9,
+            "start of line 2"
+        );
+        assert_eq!(
+            remap_offset(text, region, 9, new_len, BULLET_PREFIX),
+            new_len,
+            "end of the block"
+        );
     }
 
     #[test]
-    fn the_three_formats_are_the_documented_markers() {
-        assert_eq!(FORMATS[0], ("**", "**"), "bold");
-        assert_eq!(FORMATS[1], ("==", "=="), "highlight");
-        assert_eq!(FORMATS[2], ("<u>", "</u>"), "underline");
+    fn each_inline_marker_has_its_documented_pair() {
+        assert_eq!(BOLD, ("**", "**"), "bold");
+        assert_eq!(ITALIC, ("_", "_"), "italic");
+        assert_eq!(UNDERLINE, ("<u>", "</u>"), "underline");
+        assert_eq!(HIGHLIGHT, ("==", "=="), "highlight");
+        assert_eq!(STRIKETHROUGH, ("~~", "~~"), "strikethrough");
+    }
+
+    #[test]
+    fn highlight_runs_cover_the_whole_range_in_order() {
+        let source = "buy **milk** today";
+        let parsed = markdown::parse(source);
+        let runs = highlight_runs(source, &parsed, &(0..source.len()));
+
+        assert!(!runs.is_empty());
+        assert_eq!(runs.first().unwrap().0.start, 0);
+        assert_eq!(runs.last().unwrap().0.end, source.len());
+        for pair in runs.windows(2) {
+            assert_eq!(pair[0].0.end, pair[1].0.start, "runs must be contiguous");
+        }
+        // The word "milk" carries bold; the spaces around it do not.
+        let bold = runs
+            .iter()
+            .find(|(range, _)| range == &(6..10))
+            .expect("the content run is present");
+        assert_eq!(bold.1.font_weight, Some(FontWeight::BOLD));
+        // Markers fade to muted ink.
+        let marker = runs
+            .iter()
+            .find(|(range, _)| range == &(4..6))
+            .expect("the opening marker run is present");
+        assert_eq!(marker.1.color, Some(theme::muted_ink()));
     }
 }

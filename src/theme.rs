@@ -17,7 +17,7 @@ pub const INK: u32 = 0x2f_2a_14;
 pub const MUTED_INK: u32 = 0x6b_60_38;
 /// Mark background for `==highlight==`. Deeper than the paper so it reads.
 pub const HIGHLIGHT: u32 = 0xf7_d1_5c;
-/// Hairline between the editor and the preview.
+/// Hairline under the formatting bar.
 pub const RULE: u32 = 0xe0_d0_80;
 
 pub fn paper() -> Hsla {
