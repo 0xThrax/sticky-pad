@@ -3,6 +3,11 @@
 Each release lists what changed for someone using the pad. The version is
 written only in `Cargo.toml`, and a release tag must match it.
 
+## Unreleased
+
+- A hidden pad no longer keeps a 500 ms timer awake to blink a caret nobody can
+  see. The blink stops when the pad is hidden.
+
 ## 0.1.0
 
 The first release.

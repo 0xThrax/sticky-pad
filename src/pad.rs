@@ -265,7 +265,16 @@ impl Pad {
                 if window.is_window_active() {
                     this.on_activate(window, cx);
                 } else {
+                    // gpui delivers the editor's blur while drawing, and a pad
+                    // hidden on its special workspace stops drawing, so the
+                    // editor never learns it lost focus and its caret keeps
+                    // blinking while nobody can see it. Blur it and draw one
+                    // frame (deferred, so the draw is not re-entering this
+                    // update) to dispatch the focus change now, running the
+                    // editor's `on_blur` to stop the blink timer.
+                    window.blur(cx);
                     this.on_deactivate(cx);
+                    window.defer(cx, |window, cx| window.draw(cx).clear(cx));
                 }
             }));
         this
@@ -2019,8 +2028,8 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Entity, FontWeight, TestAppContext, VisualTestContext, WindowBounds,
-        WindowHandle, WindowOptions, base::Root, px, size,
+        AppContext as _, Entity, Focusable as _, FontWeight, TestAppContext, VisualTestContext,
+        WindowBounds, WindowHandle, WindowOptions, base::Root, px, size,
     };
 
     use super::{
@@ -3527,6 +3536,46 @@ mod tests {
             pad.read_with(cx, |pad, _| pad.surface()),
             Surface::Editor,
             "regaining focus shows the editor"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn deactivating_the_window_blurs_the_editor_to_stop_the_caret_blink(cx: &mut TestAppContext) {
+        let dir = dir("t-deactivate-blur");
+        write_note(&dir, "new.md", "body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        focus(window, cx);
+
+        assert!(
+            cx.update_window(window.into(), |_, window, cx| {
+                pad.read(cx)
+                    .editor
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+            .unwrap(),
+            "the editor holds focus while the pad is active"
+        );
+
+        // A hidden window gets no frame callbacks, so gpui would never deliver
+        // the editor's blur on its own. Deactivation must blur the editor
+        // explicitly, which is what lets the blur run and stops the caret-blink
+        // timer.
+        blur(window, cx);
+
+        assert!(
+            !cx.update_window(window.into(), |_, window, cx| {
+                pad.read(cx)
+                    .editor
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+            .unwrap(),
+            "deactivation must leave the editor unfocused"
         );
 
         fs::remove_dir_all(&dir).unwrap();

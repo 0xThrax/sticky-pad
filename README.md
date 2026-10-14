@@ -197,10 +197,10 @@ give different numbers.
 - **Headings are body-sized while you edit.** The editor cannot change text
   size within a line, so headings use weight only while the pad is focused and
   their real sizes at rest. Lines reflow when the view swaps.
-- **A hidden pad still runs its caret-blink timer.** gpui only delivers a blur
-  while drawing, and a hidden window does not draw, so a pad that was shown and
-  then hidden keeps its 500 ms blink timer running. Each tick wakes the process
-  to draw nothing.
+- **A pad started hidden keeps blinking until its first show and hide.** The
+  caret blink stops when the pad's window is deactivated, which is what hiding
+  does. A pad launched hidden at login is not deactivated until its first show
+  and hide, so its 500 ms blink timer keeps waking the process until then.
 - **Hyprland only.** Showing and hiding the pad go through Hyprland's special
   workspaces and Lua dispatch, so other compositors are not supported.
 - **Focus after `SUPER+N` depends on xdg-activation.** If keystrokes do not

@@ -37,3 +37,14 @@ plugin or with `contrib/hypr.lua`.
 14. Press `Ctrl+Shift+D`, then `Ctrl+Shift+T`. The note comes back.
 15. Run `pkill -x sticky-pad`. The last text you typed is on disk.
 16. Run `hyprctl configerrors`. It prints nothing.
+17. Hide the pad and leave it hidden. The caret-blink timer must stop, so the
+    `Timer` thread should not gain about 40 context switches over 10 s. This
+    prints each thread's voluntary switch count; run it twice, 10 s apart, and
+    compare `Timer`:
+
+    ```sh
+    pid=$(pgrep -x sticky-pad)
+    for f in /proc/$pid/task/*/status; do \
+      printf '%s %s\n' "$(cat "${f%status}comm")" \
+        "$(awk '/^voluntary_ctxt_switches/{print $2}' "$f")"; done
+    ```
