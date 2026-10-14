@@ -98,6 +98,27 @@ measured startup cost, so no separate `strip` or `install -s` step is needed:
 the profile already strips the binary. Smaller `opt-level` values were measured
 and rejected because they trade startup CPU for size.
 
+## Environment
+
+| Variable | Effect |
+|---|---|
+| `STICKY_PAD_DIR` | The notes directory. Defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/sticky-pad/notes`. |
+| `STICKY_PAD_BIN` | The binary `sticky-pad-toggle` launches, when it is not beside the toggle. |
+| `STICKY_PAD_GL=1` | Keep gpui's OpenGL backend and load every EGL vendor library as before. |
+
+gpui opens both a Vulkan and an OpenGL backend. Where Vulkan works, the OpenGL
+backend still initializes EGL, and glvnd then loads every vendor library in
+`/usr/share/glvnd/egl_vendor.d/`: Mesa's GL driver and, where installed, the
+whole NVIDIA EGL stack. On a Radeon laptop with no NVIDIA GPU that is about
+58 MB of resident memory and 7 threads for a driver the pad never uses. On
+startup, before any GPU context exists, Sticky Pad points glvnd at no EGL vendor
+library, and the window still maps and renders through Vulkan.
+
+If no Vulkan driver is installed, Sticky Pad leaves the environment alone so the
+OpenGL fallback keeps working. An `__EGL_VENDOR_LIBRARY_FILENAMES` or
+`__EGL_VENDOR_LIBRARY_DIRS` you set yourself is never overridden. Set
+`STICKY_PAD_GL=1` to force the old behavior for one run.
+
 ## Upgrading from Tack
 
 The product was renamed from `tack` to `sticky-pad`. Quit the old binary first,
@@ -162,6 +183,7 @@ src/store.rs       notes: list, create, save (atomic), trash, refresh, prune_emp
 src/pad.rs         pad view: editor, format bar, inline runs, autosave, hide
 src/markdown.rs    the Markdown subset the pad draws inline, as byte ranges
 src/theme.rs       the yellow paper palette
+src/gpu.rs         keep glvnd off the unused EGL vendor stack (Vulkan-first)
 src/hide.rs        spawn `sticky-pad-toggle hide`, no-op outside Hyprland
 bin/sticky-pad-toggle    show/hide/toggle via Omarchy Lua dispatch (hl.dsp.*),
                    centering a fresh window once and keeping a moved position

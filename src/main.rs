@@ -1,5 +1,6 @@
 //! Sticky Pad: a resident floating sticky note for Hyprland.
 
+mod gpu;
 mod hide;
 mod markdown;
 mod pad;
@@ -15,6 +16,10 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 fn main() {
+    // Before any thread or GPU context exists: keep glvnd from loading the
+    // unused EGL vendor stack. See `gpu` for why this has to be first.
+    gpu::hide_unused_egl_vendors();
+
     let dir = notes_dir();
     let lock_path = paths::lock_path();
     let _lock = match acquire_lock(&lock_path) {
