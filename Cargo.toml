@@ -2,6 +2,10 @@
 name = "sticky-pad"
 version = "0.1.0"
 edition = "2024"
+description = "A resident Markdown sticky note for Hyprland"
+license = "MIT"
+repository = "https://github.com/0xThrax/sticky-pad"
+publish = false
 
 [dependencies]
 gpui-kit = "=0.7.0"

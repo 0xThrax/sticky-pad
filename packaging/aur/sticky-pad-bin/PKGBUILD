@@ -1,0 +1,31 @@
+# Maintainer: Thrax <https://github.com/0xThrax>
+
+pkgname=sticky-pad-bin
+_pkgname=sticky-pad
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Resident Markdown sticky note for Hyprland (prebuilt binary)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/0xThrax/sticky-pad'
+license=('MIT')
+depends=(
+  glibc libgcc bash
+  libxcb libxkbcommon libxkbcommon-x11
+  wayland vulkan-icd-loader vulkan-driver libglvnd
+  hyprland jq uwsm
+)
+provides=("$_pkgname=$pkgver")
+conflicts=("$_pkgname")
+# The release binary is already stripped.
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-x86_64-linux.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-aarch64-linux.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cd "$_pkgname-$pkgver-$CARCH-linux"
+  install -Dm755 sticky-pad sticky-pad-toggle -t "$pkgdir/usr/bin/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 README.md CHANGELOG.md hypr.lua -t "$pkgdir/usr/share/doc/$pkgname/"
+}

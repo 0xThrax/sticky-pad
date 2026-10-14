@@ -1,0 +1,43 @@
+# Maintainer: Thrax <https://github.com/0xThrax>
+
+pkgname=sticky-pad
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Resident Markdown sticky note for Hyprland, built from source (688 crates, about 1.8 GB of build space)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/0xThrax/sticky-pad'
+license=('MIT')
+depends=(
+  glibc libgcc bash
+  libxcb libxkbcommon libxkbcommon-x11
+  wayland vulkan-icd-loader vulkan-driver libglvnd
+  hyprland jq uwsm
+)
+makedepends=(rust git fontconfig)
+# makepkg's lto option builds wayland-sys's C shim as GCC LTO bitcode, which
+# Rust's linker cannot read. The release profile in Cargo.toml already does
+# LTO and strips the binary, so a split debug package would be empty.
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/sticky-pad -t "$pkgdir/usr/bin/"
+  install -Dm755 bin/sticky-pad-toggle -t "$pkgdir/usr/bin/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 README.md CHANGELOG.md contrib/hypr.lua -t "$pkgdir/usr/share/doc/$pkgname/"
+}

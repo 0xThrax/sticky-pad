@@ -77,9 +77,11 @@ hide() {
   dispatch "hl.dsp.window.move({ window = \"address:${addr}\", workspace = \"${SPECIAL}\", follow = false })"
 }
 
+# `STICKY_PAD_BIN` wins; otherwise the first `sticky-pad` on PATH, so a packaged
+# /usr/bin install is never shadowed by a stale copy in a fixed location.
 launch() {
-  local bin="${STICKY_PAD_BIN:-$HOME/.local/bin/sticky-pad}"
-  if [ ! -x "$bin" ]; then
+  local bin="${STICKY_PAD_BIN:-}"
+  if [ -z "$bin" ]; then
     bin="$(command -v sticky-pad 2>/dev/null || true)"
   fi
   [ -n "$bin" ] || return 1
@@ -92,8 +94,7 @@ main() {
 
   if [ -z "$addr" ]; then
     launch || return 0
-    local i
-    for i in $(seq 1 60); do
+    for _ in $(seq 1 60); do
       sleep 0.05
       addr="$(find_window)"
       [ -n "$addr" ] && break

@@ -1,26 +1,33 @@
--- Sticky Pad: operator snippets for Omarchy/Hyprland (Lua config).
+-- Sticky Pad: Hyprland snippets for a setup without the Omarchy plugin.
 --
--- Append the first block to ~/.config/hypr/bindings.lua and the second to
--- ~/.config/hypr/autostart.lua, then run `hyprctl reload`. This file is a
--- reference; the implementer does not edit the live config.
+-- The Omarchy plugin does all of this for you at runtime. Use this file only
+-- when you run Hyprland's Lua config without that plugin. Add the lines to your
+-- config (on Omarchy: ~/.config/hypr/bindings.lua and autostart.lua), then run
+-- `hyprctl reload`.
 
--- bindings.lua
--- SUPER + N is free in Omarchy defaults, so no unbind is needed.
---
--- `center = true` only centers the window when it is first mapped (at login or
--- on a cold start). SUPER + N in `sticky-pad-toggle` centers the first show of
--- a fresh window and then leaves it alone, so a position you choose sticks
--- across later hide/show toggles. Move with SUPER + left-drag, resize with
--- SUPER + right-drag (Omarchy's tiling.lua binds SUPER + mouse:272 / mouse:273).
-o.bind("SUPER + N", "Sticky pad", "/home/user/.local/bin/sticky-pad-toggle")
+-- Toggle the pad. SUPER + N is free in Omarchy's default bindings.
+o.bind("SUPER + N", "Sticky Pad", "sticky-pad-toggle")
+
+-- Start every pad window hidden on its special workspace. `sticky-pad-toggle`
+-- brings it to the current workspace, where it tiles like any other window.
 o.window("sticky-pad", {
-  tag = "-default-opacity",
-  opacity = "1 1",
-  float = true,
-  center = true,
-  size = { 560, 420 },
   workspace = "special:sticky-pad silent",
 })
 
--- autostart.lua
-o.launch_on_start("/home/user/.local/bin/sticky-pad")
+-- Optional on Omarchy: keep the paper fully opaque instead of using the
+-- default window opacity.
+-- o.window("sticky-pad", { tag = "-default-opacity", opacity = "1 1" })
+
+-- Start the resident process at login, so the first SUPER + N is instant.
+-- Without this line the first SUPER + N starts it.
+o.launch_on_start("sticky-pad")
+
+-- Without Omarchy's `o.*` helpers, the same three lines in plain Hyprland Lua:
+--
+-- hl.bind("SUPER + N", hl.dsp.exec_cmd("sticky-pad-toggle"), { description = "Sticky Pad" })
+-- hl.window_rule({
+--   name = "sticky-pad",
+--   match = { class = "^sticky-pad$" },
+--   workspace = "special:sticky-pad silent",
+-- })
+-- hl.on("hyprland.start", function() hl.exec_cmd("sticky-pad") end)

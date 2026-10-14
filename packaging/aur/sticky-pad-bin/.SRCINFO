@@ -1,0 +1,31 @@
+pkgbase = sticky-pad-bin
+	pkgdesc = Resident Markdown sticky note for Hyprland (prebuilt binary)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/0xThrax/sticky-pad
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = glibc
+	depends = libgcc
+	depends = bash
+	depends = libxcb
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = wayland
+	depends = vulkan-icd-loader
+	depends = vulkan-driver
+	depends = libglvnd
+	depends = hyprland
+	depends = jq
+	depends = uwsm
+	provides = sticky-pad=0.1.0
+	conflicts = sticky-pad
+	options = !strip
+	options = !debug
+	source_x86_64 = https://github.com/0xThrax/sticky-pad/releases/download/v0.1.0/sticky-pad-0.1.0-x86_64-linux.tar.gz
+	sha256sums_x86_64 = SKIP
+	source_aarch64 = https://github.com/0xThrax/sticky-pad/releases/download/v0.1.0/sticky-pad-0.1.0-aarch64-linux.tar.gz
+	sha256sums_aarch64 = SKIP
+
+pkgname = sticky-pad-bin

@@ -1,0 +1,43 @@
+# Changelog
+
+Each release lists what changed for someone using the pad. The version is
+written only in `Cargo.toml`, and a release tag must match it.
+
+## 0.1.0
+
+The first public release.
+
+### The pad
+
+- `SUPER+N` shows the pad, hides it, or focuses it. `Escape` saves and hides it.
+  The process stays resident, so the next `SUPER+N` is instant.
+- Notes are plain Markdown files, one per note, in
+  `~/.local/share/sticky-pad/notes/`. Edits save after 300 ms of idle, and at
+  once on hide, quit, blur, and note switch. Saves are atomic.
+- While the pad has focus, Markdown formats inline as you type. Markers show
+  only on the block the caret is in.
+- When the pad loses focus, it shows the note rendered: real heading sizes,
+  drawn checkboxes, and no Markdown markers. Click to edit again.
+- Format keys for bold, italic, highlight, underline, strikethrough, bullets,
+  headings, and checklists. The `Aa` control in the footer offers the same
+  actions by pointer or keyboard.
+- Lists continue on `Enter`, indent with `Tab`, and outdent with `Shift+Tab`.
+  `Ctrl+Enter` cycles a line through plain, open task, and done task.
+- `Ctrl+N` starts a note. `Ctrl+PageUp` and `Ctrl+PageDown` move between notes.
+  `Ctrl+Shift+D` moves a note to `notes/.trash/`, and `Ctrl+Shift+T` brings it
+  back.
+- A note changed by another program reloads when the pad is focused. If both
+  sides changed it, the pad keeps its text and writes the other version beside
+  it as `<name>.conflict.md`, and says so in the footer.
+
+### Install and integration
+
+- Release archives for x86_64 Linux, with `SHA256SUMS`.
+- AUR packages (`sticky-pad-bin` and `sticky-pad`) and an Omarchy plugin are
+  ready. They will be published once this repository is public.
+- `sticky-pad-toggle` now launches the first `sticky-pad` on `PATH`, so a
+  packaged install in `/usr/bin` is never shadowed by an old copy in
+  `~/.local/bin`. `STICKY_PAD_BIN` still overrides it.
+- Where Vulkan works, the pad no longer loads the OpenGL driver stack it never
+  uses. `STICKY_PAD_GL=1` restores the old behavior.
+- Notes from the earlier `tack` name move to the new directory on first start.
