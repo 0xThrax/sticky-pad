@@ -55,6 +55,12 @@ pub struct Parsed {
     pub content: Vec<(Range<usize>, Mark)>,
     /// Block and inline marker byte ranges to fade, in source order.
     pub markers: Vec<Range<usize>>,
+    /// The subset of [`Self::markers`] that are list or task markers, indent
+    /// included. Unlike the inline delimiters and heading hashes, these stay
+    /// faded but visible even off the caret's block: a marker drawn fully
+    /// transparent leaves an indent with no bullet glyph, because the editor
+    /// cannot substitute a rendered `\u{2022}`.
+    pub list_markers: Vec<Range<usize>>,
 }
 
 /// Find every marker and formatted content range in `source`.
@@ -112,6 +118,74 @@ fn step_fence(fence: &mut Option<usize>, text: &str) {
     }
 }
 
+/// The source byte ranges of the blocks that `selection` touches.
+///
+/// A block is one heading, one paragraph (a run of consecutive plain lines), or
+/// one list item; a blank line and a fenced-code line each stand alone. The pad
+/// shares this with the highlighter so a marker is drawn only while the caret or
+/// selection is in the same block: a collapsed caret touches its own block, and
+/// a selection touches every block it covers. Wrapped visual lines belong to the
+/// logical line that produced them, so a wrapped paragraph stays one block.
+pub fn blocks_touched(source: &str, selection: &Range<usize>) -> Vec<Range<usize>> {
+    let blocks = blocks(source);
+    let mut touched = Vec::new();
+    if selection.is_empty() {
+        let at = selection.start.min(source.len());
+        for block in &blocks {
+            if block.start <= at && at < block.end {
+                touched.push(block.clone());
+                return touched;
+            }
+        }
+        // The caret is after the last line's newline: reveal the last block.
+        if let Some(last) = blocks.last() {
+            touched.push(last.clone());
+        }
+    } else {
+        for block in &blocks {
+            if block.start < selection.end && selection.start < block.end {
+                touched.push(block.clone());
+            }
+        }
+    }
+    touched
+}
+
+/// Top-level block byte ranges of `source`, in source order.
+fn blocks(source: &str) -> Vec<Range<usize>> {
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    let mut paragraph: Option<Range<usize>> = None;
+    let mut fence: Option<usize> = None;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let span = offset..offset + line.len();
+        offset += line.len();
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let inside = fence.is_some();
+        step_fence(&mut fence, text);
+        let fenced = inside || fence.is_some();
+        let plain = !fenced
+            && heading_marker(text).is_none()
+            && list_prefix(text).is_none()
+            && !text.trim().is_empty();
+        if plain {
+            paragraph = Some(match paragraph {
+                Some(run) => run.start..span.end,
+                None => span,
+            });
+        } else {
+            if let Some(run) = paragraph.take() {
+                blocks.push(run);
+            }
+            blocks.push(span);
+        }
+    }
+    if let Some(run) = paragraph {
+        blocks.push(run);
+    }
+    blocks
+}
+
 /// The backtick count of an opening code fence at the start of `text`, if any.
 /// A fence opens on three or more backticks after optional whitespace.
 fn fence_open(text: &str) -> Option<usize> {
@@ -142,6 +216,7 @@ fn parse_line(line: &str, base: usize, parsed: &mut Parsed) {
 
     if let Some(marker_len) = list_marker(text) {
         parsed.markers.push(base..base + marker_len);
+        parsed.list_markers.push(base..base + marker_len);
         if checked_task(&text[..marker_len]) {
             parsed
                 .content
@@ -762,5 +837,62 @@ mod tests {
         // A number with no separator space is not a list.
         assert_eq!(list_prefix("1)item"), None);
         assert_eq!(list_prefix("not a list"), None);
+    }
+
+    #[test]
+    fn list_markers_are_also_reported_as_the_always_visible_subset() {
+        let bullet = parse("- **milk**");
+        assert!(bullet.list_markers.contains(&(0..2)));
+        assert!(bullet.markers.contains(&(0..2)));
+        // The inline delimiters of the same line are not list markers.
+        assert!(!bullet.list_markers.contains(&(2..4)));
+        let task = parse("- [x] done");
+        assert_eq!(task.list_markers, vec![0..6]);
+        // A heading hash is a marker, but never a list marker.
+        let heading = parse("# Title");
+        assert_eq!(heading.markers, vec![0..1]);
+        assert!(heading.list_markers.is_empty());
+    }
+
+    #[test]
+    fn probe_blocks_split_headings_paragraphs_and_lists() {
+        let source = "# Title\npara one\nstill one\n- item\n\npara two\n";
+        assert_eq!(
+            blocks(source),
+            vec![0..8, 8..27, 27..34, 34..35, 35..44],
+            "a heading, one two-line paragraph, a list item, a blank, and a paragraph"
+        );
+    }
+
+    #[test]
+    fn probe_blocks_touched_expands_a_caret_and_spans_a_selection() {
+        let source = "a\nb\n\n- c\n";
+        assert_eq!(
+            blocks_touched(source, &(1..1)),
+            vec![0..4],
+            "a caret in a paragraph touches its two lines"
+        );
+        assert_eq!(
+            blocks_touched(source, &(6..6)),
+            vec![5..9],
+            "a caret in a list item touches only that line"
+        );
+        assert_eq!(
+            blocks_touched(source, &(1..6)),
+            vec![0..4, 4..5, 5..9],
+            "a selection touches every block it covers"
+        );
+        // A fence line stands alone and its contents are never parsed.
+        let fenced = "```\n- not a list\n```\n- real\n";
+        assert_eq!(
+            blocks_touched(fenced, &(0..0)),
+            vec![0..4],
+            "a caret on the opening fence touches only that fence line"
+        );
+        assert_eq!(
+            blocks_touched(fenced, &(23..23)),
+            vec![21..28],
+            "the line after the closing fence is a real list item"
+        );
     }
 }

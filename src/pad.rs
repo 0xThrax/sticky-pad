@@ -7,6 +7,7 @@
 //! turns them into inline [`HighlightStyle`] runs. The note file stays plain
 //! Markdown, and the formatting bar writes the same markers the keys do.
 
+use std::cell::Cell;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,13 @@ const UNDERLINE: (&str, &str) = ("<u>", "</u>");
 const HIGHLIGHT: (&str, &str) = ("==", "==");
 const STRIKETHROUGH: (&str, &str) = ("~~", "~~");
 
+/// The editor's selected byte range, shared from [`Pad`] to its highlighter.
+///
+/// `Pad` writes the caret's collapsed range or the selection before each draw,
+/// from `cx.observe(&editor)`. The highlighter reads it to reveal a marker only
+/// on the block the caret or selection touches. A tuple keeps [`Cell`] copyable.
+type SharedReveal = Rc<Cell<Option<(usize, usize)>>>;
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Hide, Some(CONTEXT)),
@@ -101,6 +109,8 @@ pub struct Pad {
     notice: Option<String>,
     focus_handle: FocusHandle,
     editor: Entity<EditorState>,
+    /// The editor selection, mirrored for the highlighter. See [`SharedReveal`].
+    reveal: SharedReveal,
     save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -110,6 +120,7 @@ impl Pad {
         if store.notes.is_empty() {
             store.create();
         }
+        let reveal: SharedReveal = Rc::new(Cell::new(None));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .line_number(false)
@@ -118,11 +129,12 @@ impl Pad {
                 .smart_indent(false)
                 .searchable(false)
                 .language("markdown");
-            state.set_highlighter_factory(markdown_highlighter_factory(), cx);
+            state.set_highlighter_factory(markdown_highlighter_factory(reveal.clone()), cx);
             state
         });
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor_event),
+            cx.observe(&editor, |this, _editor, cx| this.sync_reveal(cx)),
             cx.on_release(|this, cx| this.flush_current(cx)),
         ];
         let mut this = Self {
@@ -133,10 +145,14 @@ impl Pad {
             notice: None,
             focus_handle: cx.focus_handle(),
             editor,
+            reveal,
             save_task: None,
             _subscriptions: subscriptions,
         };
         this.load(0, window, cx);
+        // `load` seeds the editor before its first draw; mirror the caret now in
+        // case the observe callback has not run yet.
+        this.sync_reveal(cx);
         this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -144,6 +160,15 @@ impl Pad {
                 }
             }));
         this
+    }
+
+    /// Publish the editor's selection to the highlighter for the next draw.
+    ///
+    /// `cx.observe(&editor)` calls this on every editor notify, which runs
+    /// before the next draw, so the reveal follows the caret without polling.
+    fn sync_reveal(&mut self, cx: &mut Context<Self>) {
+        let selection = self.editor.read(cx).selected_range();
+        self.reveal.set(Some((selection.start, selection.end)));
     }
 
     /// On window activation, pick up outside edits, then take focus back.
@@ -744,18 +769,32 @@ fn line_region(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The factory the editor calls to build the inline run highlighter.
-fn markdown_highlighter_factory() -> InputHighlighterFactory {
-    Rc::new(|_| Some(Box::new(MarkdownHighlighter::default()) as Box<dyn InputHighlighter>))
+fn markdown_highlighter_factory(reveal: SharedReveal) -> InputHighlighterFactory {
+    Rc::new(move |_| {
+        Some(Box::new(MarkdownHighlighter::new(reveal.clone())) as Box<dyn InputHighlighter>)
+    })
 }
 
 /// Turns the parsed Markdown ranges into inline [`HighlightStyle`] runs.
 ///
 /// The editor asks for the runs covering a span of visible lines. Parsing is a
-/// pure function of the text, cached on every edit by [`Self::update`].
-#[derive(Default)]
+/// pure function of the text, cached on every edit by [`Self::update`]. The
+/// shared [`SharedReveal`] decides which inline markers are drawn: those on the
+/// caret's or selection's blocks, and none off them.
 struct MarkdownHighlighter {
     source: String,
     parsed: Parsed,
+    reveal: SharedReveal,
+}
+
+impl MarkdownHighlighter {
+    fn new(reveal: SharedReveal) -> Self {
+        Self {
+            source: String::new(),
+            parsed: Parsed::default(),
+            reveal,
+        }
+    }
 }
 
 impl InputHighlighter for MarkdownHighlighter {
@@ -780,7 +819,11 @@ impl InputHighlighter for MarkdownHighlighter {
         range: &Range<usize>,
         _resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        highlight_runs(&self.source, &self.parsed, range)
+        let revealed = match self.reveal.get() {
+            Some((start, end)) => markdown::blocks_touched(&self.source, &(start..end)),
+            None => Vec::new(),
+        };
+        highlight_runs(&self.source, &self.parsed, range, &revealed)
     }
 
     fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
@@ -797,10 +840,16 @@ impl InputHighlighter for MarkdownHighlighter {
 /// are known without re-reading the whole list. The content marks of a run are
 /// applied in the parser's order, so the output is byte-identical to
 /// [`highlight_runs_reference`].
+///
+/// A marker on a block in `revealed` is drawn with faded ink, as before. A
+/// marker off every revealed block is drawn fully transparent (`fade_out = 1.0`)
+/// instead, except a list or task marker, which stays faded but visible
+/// everywhere so its indent keeps a glyph.
 fn highlight_runs(
     source: &str,
     parsed: &Parsed,
     range: &Range<usize>,
+    revealed: &[Range<usize>],
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let start = range.start.min(source.len());
     let end = range.end.min(source.len());
@@ -814,10 +863,15 @@ fn highlight_runs(
         .iter()
         .filter_map(|(span, mark)| clip_span(span, start, end).map(|span| (span, *mark)))
         .collect();
-    let markers: Vec<Range<usize>> = parsed
+    // Each visibility flag is decided from the whole marker, before clipping,
+    // so a marker cut by the viewport keeps its own reveal state.
+    let markers: Vec<(Range<usize>, bool)> = parsed
         .markers
         .iter()
-        .filter_map(|span| clip_span(span, start, end))
+        .filter_map(|span| {
+            clip_span(span, start, end)
+                .map(|clipped| (clipped, marker_hidden(parsed, span, revealed)))
+        })
         .collect();
 
     // Every clipped edge is a boundary of the run layout. `parsed` is not in
@@ -829,7 +883,7 @@ fn highlight_runs(
         cuts.push(span.start);
         cuts.push(span.end);
     }
-    for span in &markers {
+    for (span, _) in &markers {
         cuts.push(span.start);
         cuts.push(span.end);
     }
@@ -841,15 +895,16 @@ fn highlight_runs(
     let mut content_end: Vec<usize> = (0..content.len()).collect();
     content_end.sort_unstable_by_key(|&i| content[i].0.end);
     let mut marker_start: Vec<usize> = (0..markers.len()).collect();
-    marker_start.sort_unstable_by_key(|&i| markers[i].start);
+    marker_start.sort_unstable_by_key(|&i| markers[i].0.start);
     let mut marker_end: Vec<usize> = (0..markers.len()).collect();
-    marker_end.sort_unstable_by_key(|&i| markers[i].end);
+    marker_end.sort_unstable_by_key(|&i| markers[i].0.end);
 
     let mut runs = Vec::with_capacity(cuts.len().saturating_sub(1));
     // Content indexes active at the current boundary, kept ascending so styles
     // apply in the parser's order.
     let mut active_content: Vec<usize> = Vec::new();
     let mut active_markers = 0usize;
+    let mut active_hidden = 0usize;
     let mut next_start = 0; // cursor into `content_start`
     let mut next_end = 0; // cursor into `content_end`
     let mut next_marker_start = 0; // cursor into `marker_start`
@@ -874,14 +929,25 @@ fn highlight_runs(
             next_end += 1;
         }
         while next_marker_start < marker_start.len()
-            && markers[marker_start[next_marker_start]].start <= from
+            && markers[marker_start[next_marker_start]].0.start <= from
         {
-            active_markers += 1;
+            let ix = marker_start[next_marker_start];
+            if markers[ix].1 {
+                active_hidden += 1;
+            } else {
+                active_markers += 1;
+            }
             next_marker_start += 1;
         }
-        while next_marker_end < marker_end.len() && markers[marker_end[next_marker_end]].end <= from
+        while next_marker_end < marker_end.len()
+            && markers[marker_end[next_marker_end]].0.end <= from
         {
-            active_markers -= 1;
+            let ix = marker_end[next_marker_end];
+            if markers[ix].1 {
+                active_hidden -= 1;
+            } else {
+                active_markers -= 1;
+            }
             next_marker_end += 1;
         }
 
@@ -892,14 +958,30 @@ fn highlight_runs(
         for &ix in &active_content {
             apply_mark(&mut style, content[ix].1);
         }
-        // Markers are applied last so their faded ink wins over a run's color.
+        // Markers are applied last so their ink wins over a run's color. A
+        // visible marker is faded; a hidden one is transparent.
         if active_markers > 0 {
             style.color = Some(theme::muted_ink());
             style.fade_out = Some(0.6);
+        } else if active_hidden > 0 {
+            style.color = Some(theme::muted_ink());
+            style.fade_out = Some(1.0);
         }
         runs.push((from..to, style));
     }
     runs
+}
+
+/// Whether a marker is drawn fully transparent: an inline delimiter or heading
+/// hash that no revealed block overlaps.
+///
+/// List and task markers are never hidden, so their indent keeps a visible
+/// glyph.
+fn marker_hidden(parsed: &Parsed, span: &Range<usize>, revealed: &[Range<usize>]) -> bool {
+    !parsed.list_markers.contains(span)
+        && !revealed
+            .iter()
+            .any(|block| block.start < span.end && span.start < block.end)
 }
 
 /// The pre-sweep `highlight_runs`, kept as the reference the sweep is checked
@@ -911,12 +993,19 @@ fn highlight_runs_reference(
     source: &str,
     parsed: &Parsed,
     range: &Range<usize>,
+    revealed: &[Range<usize>],
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let start = range.start.min(source.len());
     let end = range.end.min(source.len());
     if start >= end {
         return Vec::new();
     }
+
+    let markers: Vec<(Range<usize>, bool)> = parsed
+        .markers
+        .iter()
+        .map(|span| (span.clone(), marker_hidden(parsed, span, revealed)))
+        .collect();
 
     let mut cuts = vec![start, end];
     for (span, _) in &parsed.content {
@@ -925,7 +1014,7 @@ fn highlight_runs_reference(
             cuts.push(span.end.min(end));
         }
     }
-    for span in &parsed.markers {
+    for (span, _) in &markers {
         if span.start < end && span.end > start {
             cuts.push(span.start.max(start));
             cuts.push(span.end.min(end));
@@ -946,14 +1035,20 @@ fn highlight_runs_reference(
                 apply_mark(&mut style, *mark);
             }
         }
-        // Markers are applied last so their faded ink wins over a run's color.
-        if parsed
-            .markers
+        // Markers are applied last so their ink wins over a run's color. A
+        // visible marker is faded; a hidden one is transparent.
+        let visible = markers
             .iter()
-            .any(|span| span.start <= from && span.end >= to)
-        {
+            .any(|(span, hidden)| !hidden && span.start <= from && span.end >= to);
+        let hidden = markers
+            .iter()
+            .any(|(span, hidden)| *hidden && span.start <= from && span.end >= to);
+        if visible {
             style.color = Some(theme::muted_ink());
             style.fade_out = Some(0.6);
+        } else if hidden {
+            style.color = Some(theme::muted_ink());
+            style.fade_out = Some(1.0);
         }
         runs.push((from..to, style));
     }
@@ -1893,7 +1988,8 @@ mod tests {
         cx.run_until_parked();
 
         let parsed = markdown::parse(body);
-        let runs = highlight_runs(body, &parsed, &(0..body.len()));
+        let whole = 0..body.len();
+        let runs = highlight_runs(body, &parsed, &whole, std::slice::from_ref(&whole));
         let body_run = runs
             .iter()
             .find(|(range, _)| range == &(6..10))
@@ -1913,7 +2009,8 @@ mod tests {
         cx.run_until_parked();
 
         let parsed = markdown::parse(body);
-        let runs = highlight_runs(body, &parsed, &(0..body.len()));
+        let whole = 0..body.len();
+        let runs = highlight_runs(body, &parsed, &whole, std::slice::from_ref(&whole));
         let code_run = runs
             .iter()
             .find(|(range, _)| range == &(1..5))
@@ -2048,7 +2145,8 @@ mod tests {
         assert_eq!(body, "**milk**", "the file keeps plain Markdown");
 
         let parsed = markdown::parse(&body);
-        let runs = highlight_runs(&body, &parsed, &(0..body.len()));
+        let whole = 0..body.len();
+        let runs = highlight_runs(&body, &parsed, &whole, std::slice::from_ref(&whole));
         assert!(
             runs.iter()
                 .any(|(_, style)| style.font_weight == Some(FontWeight::BOLD)),
@@ -2157,17 +2255,27 @@ mod tests {
         ];
         for source in corpus {
             let parsed = markdown::parse(source);
-            let mut ranges: Vec<Range<usize>> = vec![0..source.len()];
+            let whole = 0..source.len();
+            let mut ranges: Vec<Range<usize>> = vec![whole.clone()];
             // Every prefix and suffix window, which lands a boundary inside
             // every marker and content span.
             for at in 0..=source.len() {
                 ranges.push(0..at);
                 ranges.push(at..source.len());
             }
-            for range in ranges {
-                let expected = highlight_runs_reference(source, &parsed, &range);
-                let got = highlight_runs(source, &parsed, &range);
-                assert_eq!(got, expected, "source={source:?} range={range:?}");
+            // Reveal scenarios: nothing, everything, and the blocks each caret
+            // or selection touches, so hidden markers are exercised too.
+            let mut reveals: Vec<Vec<Range<usize>>> = vec![Vec::new(), vec![whole.clone()]];
+            for at in 0..=source.len() {
+                reveals.push(markdown::blocks_touched(source, &(at..at)));
+                reveals.push(markdown::blocks_touched(source, &(0..at)));
+            }
+            for range in &ranges {
+                for revealed in &reveals {
+                    let expected = highlight_runs_reference(source, &parsed, range, revealed);
+                    let got = highlight_runs(source, &parsed, range, revealed);
+                    assert_eq!(got, expected, "source={source:?} range={range:?}");
+                }
             }
         }
     }
@@ -2257,7 +2365,8 @@ mod tests {
     fn highlight_runs_cover_the_whole_range_in_order() {
         let source = "buy **milk** today";
         let parsed = markdown::parse(source);
-        let runs = highlight_runs(source, &parsed, &(0..source.len()));
+        let whole = 0..source.len();
+        let runs = highlight_runs(source, &parsed, &whole, std::slice::from_ref(&whole));
 
         assert!(!runs.is_empty());
         assert_eq!(runs.first().unwrap().0.start, 0);
@@ -2277,6 +2386,127 @@ mod tests {
             .find(|(range, _)| range == &(4..6))
             .expect("the opening marker run is present");
         assert_eq!(marker.1.color, Some(theme::muted_ink()));
+    }
+
+    #[test]
+    fn probe_inline_delimiters_hide_off_the_caret_block() {
+        let source = "# Title\nbuy **milk** today\n";
+        let parsed = markdown::parse(source);
+        // The caret is on the heading line, so the paragraph is off its block.
+        let revealed = markdown::blocks_touched(source, &(0..0));
+        let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
+        let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
+
+        assert_eq!(fade(0..1), Some(0.6), "the caret block's hash stays faded");
+        assert_eq!(
+            fade(12..14),
+            Some(1.0),
+            "a bold delimiter off the caret block is transparent"
+        );
+        assert_eq!(fade(18..20), Some(1.0), "its closing delimiter too");
+    }
+
+    #[test]
+    fn probe_list_and_task_markers_stay_visible_off_the_caret_block() {
+        let source = "# Title\n- [x] done\n";
+        let parsed = markdown::parse(source);
+        // Caret in the heading, so the task marker's block is off the caret.
+        let revealed = markdown::blocks_touched(source, &(0..0));
+        let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
+        let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
+
+        assert_eq!(fade(0..1), Some(0.6));
+        assert_eq!(
+            fade(8..14),
+            Some(0.6),
+            "a task marker stays faded but visible off the caret block"
+        );
+        assert_ne!(
+            fade(8..14),
+            Some(1.0),
+            "a transparent marker would leave a bare indent with no glyph"
+        );
+    }
+
+    #[test]
+    fn probe_a_selection_reveals_every_touched_block() {
+        let source = "# Title\nbuy **milk**\n- item\nbuy **eggs**\n";
+        let parsed = markdown::parse(source);
+        // From inside the first paragraph into the second, spanning the list.
+        let revealed = markdown::blocks_touched(source, &(10..35));
+        let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
+        let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
+
+        assert_eq!(fade(0..1), Some(1.0), "the untouched heading stays hidden");
+        assert_eq!(fade(12..14), Some(0.6), "the first touched paragraph shows");
+        assert_eq!(fade(21..23), Some(0.6), "the list block shows");
+        assert_eq!(
+            fade(32..34),
+            Some(0.6),
+            "the second touched paragraph shows"
+        );
+    }
+
+    #[test]
+    fn probe_focus_alone_does_not_reveal_the_whole_document() {
+        let source = "buy **milk**\n\nbuy **eggs**\n";
+        let parsed = markdown::parse(source);
+        // The caret is in the first paragraph; the editor is focused and
+        // editable, but that must not reveal the second paragraph's markers.
+        let revealed = markdown::blocks_touched(source, &(5..5));
+        assert_eq!(revealed.len(), 1, "a collapsed caret touches one block");
+        let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
+        let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
+
+        assert_eq!(fade(4..6), Some(0.6), "the caret block's delimiter shows");
+        assert_eq!(fade(18..20), Some(1.0), "the other paragraph stays hidden");
+    }
+
+    #[test]
+    fn probe_a_wrapped_paragraph_is_one_block() {
+        let source = "buy **milk**\nand **eggs**\n";
+        let parsed = markdown::parse(source);
+        // A caret on the first line of a two-line paragraph reveals both its
+        // visual lines, because they are one block.
+        let revealed = markdown::blocks_touched(source, &(5..5));
+        assert_eq!(revealed, vec![0..source.len()], "one paragraph, one block");
+        let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
+        let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
+        assert_eq!(fade(4..6), Some(0.6));
+        assert_eq!(fade(17..19), Some(0.6), "the wrapped line is in the block");
+    }
+
+    #[gpui_kit::test]
+    fn the_reveal_follows_the_caret_and_a_selection(cx: &mut TestAppContext) {
+        let dir = dir("t-reveal-follow");
+        let body = "# Title\nbuy **milk**\n";
+        write_note(&dir, "new.md", body, 2_000);
+        let (_window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // The highlighter shares the selection through `cx.observe(&editor)`.
+        select(&pad, 1..1, cx);
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.reveal.get()),
+            Some((1, 1)),
+            "a caret move publishes the collapsed range"
+        );
+
+        select(&pad, 15..15, cx);
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.reveal.get()),
+            Some((15, 15)),
+            "the reveal follows the caret into the paragraph"
+        );
+
+        select(&pad, 3..15, cx);
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.reveal.get()),
+            Some((3, 15)),
+            "a selection publishes both its ends"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[gpui_kit::test]

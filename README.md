@@ -8,6 +8,18 @@ the note itself. While you type, its basic Markdown renders inline, so
 `**bold**` and `_italic_` show as formatted text in the same place you edit,
 with the markers faded. A slim bar along the top applies the formats.
 
+Markers show only on the block your caret is in: one heading, one paragraph, or
+one list item, its wrapped lines included. Move the caret and the `**`, `_`,
+`==`, `~~`, backtick, and heading `#` markers appear there and are drawn fully
+transparent on every other block. Selecting several blocks shows the markers in
+each of them. List and task markers (`- `, `1. `, `- [ ] `, `- [x] `) stay faded
+but visible on every line, so an indent never loses its bullet.
+
+The editor cannot collapse or resize a marker it draws transparent, so a hidden
+marker still takes its width: `buy **milk** today` reads as `buy   milk   today`
+with the gaps where the markers are. The note file is never rewritten; only the
+inline view differs. The gaps close when the at-rest rendering lands.
+
 Inline formats: `**bold**`, `_italic_` (or `*italic*`), `==highlight==`,
 `<u>underline</u>`, `~~strikethrough~~`, `` `code` ``, `# heading`, and `- `,
 `* `, `+ `, or `1. ` bullet lists, including indented sub-bullets. A task item
@@ -234,6 +246,10 @@ Run these after the operator steps and an install:
   `<name>.conflict.md` file beside it.
 - L19 Press `Ctrl+Shift+D`, then `Ctrl+Shift+T`. The note comes back into the
   list and is shown again.
+- L20 Type `# Title` on one line and `buy **milk**` on the next. Only the
+  markers on the block the caret is in show; move the caret between them and
+  they follow. A `- item` line keeps its `- ` visible either way. Select both
+  lines and both blocks show their markers.
 
 ## Test
 
@@ -246,7 +262,10 @@ Markdown round-trip. The path tests cover every notes-directory source and the
 one-time `tack` migration. The markdown tests cover each supported format,
 unmatched markers, nesting, multi-byte text, code spans, the word-boundary rules
 for `_` and `*`, indented bullets, task markers, and the next-marker a list
-continues with. The pad tests cover the inline style runs, the keyboard loop,
+continues with. The pad tests cover the inline style runs, the caret-block
+reveal (inline delimiters hidden off the caret's block, list markers kept
+visible, a selection revealing every block it touches, and focus alone never
+revealing the whole note), the keyboard loop,
 each format key, each format-bar control, Enter continuing and ending a list,
 `Ctrl+Enter` cycling a checklist, `Tab` and `Shift+Tab` on a list line, the caret
 staying put when the window regains focus, picking up outside edits on
