@@ -43,6 +43,7 @@ Markdown source and only draws it formatted inline.
 | `Tab` | indent every selected list line by two spaces |
 | `Shift+Tab` | outdent every selected list line by two spaces |
 | `Ctrl+Shift+D` | move the current note to `notes/.trash/` |
+| `Ctrl+Shift+T` | restore the last note trashed this session |
 | `Ctrl+Q` | save and quit |
 
 Each format key is a toggle: press it on text that already carries the markers
@@ -67,6 +68,15 @@ launched pad is centered once.
 
 Each change autosaves after 300 ms of idle. Hide, quit, blur, note switches, and
 the format keys save at once. A blank note is removed on hide or note switch.
+
+The pad re-reads the notes directory each time its window becomes active, so
+plain files stay safe to edit elsewhere. A note changed on disk reloads when the
+pad has no unsaved edit, and a `*.md` file dropped into the directory joins the
+list. When both the pad and another program changed the same note, the pad keeps
+its own text and writes the disk version beside it as `<name>.conflict.md`, then
+says so in the footer. After `Ctrl+Shift+D` the footer offers `Ctrl+Shift+T`,
+which moves the file back, under its original name or a free `-2` name, and
+shows it again.
 
 ## Build and install
 
@@ -136,7 +146,7 @@ hand.
 Cargo.toml
 src/main.rs        lock, notes dir, migration, window options
 src/paths.rs       notes/lock paths and the one-time tack -> sticky-pad move
-src/store.rs       notes: list, create, save (atomic), trash, prune_empty
+src/store.rs       notes: list, create, save (atomic), trash, refresh, prune_empty
 src/pad.rs         pad view: editor, format bar, inline runs, autosave, hide
 src/markdown.rs    the Markdown subset the pad draws inline, as byte ranges
 src/theme.rs       the yellow paper palette
@@ -183,6 +193,13 @@ Run these after the operator steps and an install:
   line two spaces and `Shift+Tab` takes it back.
 - L17 Move the caret into the middle of the note, click another window, then
   bring the pad back. The caret is still where you left it.
+- L18 With the pad running, edit the current note in another program and drop a
+  new `.md` file into the notes directory, then bring the pad back. The note
+  shows the edited text and the counter includes the new file. Edit both the pad
+  and the file before returning; the pad keeps its text and leaves a
+  `<name>.conflict.md` file beside it.
+- L19 Press `Ctrl+Shift+D`, then `Ctrl+Shift+T`. The note comes back into the
+  list and is shown again.
 
 ## Test
 
@@ -190,15 +207,17 @@ Run these after the operator steps and an install:
 cargo test
 ```
 
-The store tests cover list, create, atomic save, trash, prune, and a Markdown
-round-trip. The path tests cover every notes-directory source and the one-time
-`tack` migration. The markdown tests cover each supported format, unmatched
-markers, nesting, multi-byte text, code spans, the word-boundary rules for `_`
-and `*`, indented bullets, task markers, and the next-marker a list continues
-with. The pad tests cover the inline style runs, the keyboard loop, each format
-key, each format-bar control, Enter continuing and ending a list, `Ctrl+Enter`
-cycling a checklist, `Tab` and `Shift+Tab` on a list line, and the caret staying
-put when the window regains focus.
+The store tests cover list, create, atomic save, trash, refresh, prune, and a
+Markdown round-trip. The path tests cover every notes-directory source and the
+one-time `tack` migration. The markdown tests cover each supported format,
+unmatched markers, nesting, multi-byte text, code spans, the word-boundary rules
+for `_` and `*`, indented bullets, task markers, and the next-marker a list
+continues with. The pad tests cover the inline style runs, the keyboard loop,
+each format key, each format-bar control, Enter continuing and ending a list,
+`Ctrl+Enter` cycling a checklist, `Tab` and `Shift+Tab` on a list line, the caret
+staying put when the window regains focus, picking up outside edits on
+activation (reload, a new file, and a conflict copy), and trashing then restoring
+a note.
 `cargo build --release` builds the resident binary.
 
 ## Known gap

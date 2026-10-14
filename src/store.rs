@@ -19,6 +19,18 @@ pub struct Store {
     pub notes: Vec<Note>,
 }
 
+/// What one [`Store::refresh`] found by comparing the directory with the notes
+/// the pad already holds.
+#[derive(Default, Debug, PartialEq)]
+pub struct Changes {
+    /// Notes whose file changed on disk, as `(index into notes, body on disk)`.
+    /// The store's copy of each has already been brought up to date.
+    pub modified: Vec<(usize, String)>,
+    /// File names of `*.md` files that were not loaded before, in the order
+    /// they were found.
+    pub added: Vec<String>,
+}
+
 impl Store {
     /// Create `dir` and `dir/.trash`, then load `*.md` newest first.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
@@ -28,7 +40,8 @@ impl Store {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || is_conflict_name(&name) {
                 continue;
             }
             let path = entry.path();
@@ -46,6 +59,60 @@ impl Store {
         }
         notes.sort_by(|a, b| b.modified.cmp(&a.modified));
         Ok(Self { dir, notes })
+    }
+
+    /// Re-read the directory for edits made outside the pad.
+    ///
+    /// Every known note whose file mtime moved is re-read, and the store's
+    /// copy is updated. Unknown `*.md` files are added. The pad keeps the
+    /// visible note's index either way: added files go to the end rather than
+    /// the newest-first front, because the order already only holds at open
+    /// and moving a note under the caret would be worse. Conflict copies the
+    /// pad itself wrote are skipped, so they never become notes.
+    pub fn refresh(&mut self) -> Changes {
+        let mut changes = Changes::default();
+
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || is_conflict_name(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.extension().is_some_and(|e| e == "md") || !path.is_file() {
+                    continue;
+                }
+                if self.notes.iter().any(|n| n.path == path) {
+                    continue;
+                }
+                let body = fs::read_to_string(&path).unwrap_or_default();
+                let modified = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                self.notes.push(Note {
+                    path,
+                    body,
+                    modified,
+                });
+                changes.added.push(name.to_string());
+            }
+        }
+
+        for (ix, note) in self.notes.iter_mut().enumerate() {
+            let Ok(modified) = fs::metadata(&note.path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if modified == note.modified {
+                continue;
+            }
+            let body = fs::read_to_string(&note.path).unwrap_or_default();
+            note.body = body.clone();
+            note.modified = modified;
+            changes.modified.push((ix, body));
+        }
+
+        changes
     }
 
     /// Make an empty in-memory note at index 0. The file is written on the
@@ -87,7 +154,9 @@ impl Store {
         fs::write(&tmp, body)?;
         fs::rename(&tmp, &note.path)?;
         note.body = body.to_string();
-        note.modified = SystemTime::now();
+        // The file's own mtime, not `now`, so a later `refresh` does not read
+        // the pad's own save back as an outside change.
+        note.modified = file_mtime(&note.path, SystemTime::now());
         Ok(())
     }
 
@@ -149,8 +218,20 @@ impl Store {
     }
 }
 
+/// Whether `name` is a conflict copy the pad wrote beside a note.
+fn is_conflict_name(name: &str) -> bool {
+    name.ends_with(".conflict.md")
+}
+
+/// The file's own modified time, or `fallback` when it cannot be read.
+fn file_mtime(path: &Path, fallback: SystemTime) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(fallback)
+}
+
 /// A free path in `dir` for `name`, adding `-2`, `-3`, ... before the extension.
-fn unused_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn unused_path(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
     if !first.exists() {
         return first;
@@ -343,6 +424,78 @@ mod tests {
             assert_eq!(reopened.notes[0].body, *body, "body {n} did not round-trip");
             assert_eq!(fs::read_to_string(&path).unwrap(), *body);
         }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_is_not_read_back_as_an_outside_change() {
+        let dir = temp_dir("t7");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        store.save(ix, "hello\n").unwrap();
+
+        // The pad sets `modified` from the file, so its own write is not a change.
+        let changes = store.refresh();
+        assert!(changes.modified.is_empty());
+        assert!(changes.added.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_reports_a_file_changed_on_disk() {
+        let dir = temp_dir("t8");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        store.save(ix, "first\n").unwrap();
+
+        let path = store.notes[ix].path.clone();
+        fs::write(&path, "second\n").unwrap();
+        set_mtime(&path, 9_000);
+
+        let changes = store.refresh();
+        assert_eq!(changes.modified, vec![(ix, "second\n".to_string())]);
+        assert!(changes.added.is_empty());
+        assert_eq!(store.notes[ix].body, "second\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_adds_a_new_file_without_moving_the_current_note() {
+        let dir = temp_dir("t9");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        store.save(ix, "a\n").unwrap();
+        fs::write(dir.join("dropped.md"), "dropped\n").unwrap();
+
+        let changes = store.refresh();
+        assert_eq!(changes.added, vec!["dropped.md".to_string()]);
+        assert_eq!(store.notes.len(), 2);
+        assert_eq!(
+            store.notes[ix].body, "a\n",
+            "the loaded note keeps its index"
+        );
+        assert_eq!(
+            store.notes[1].path.file_name().unwrap(),
+            "dropped.md",
+            "new files join at the end"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conflict_copies_are_not_loaded_as_notes() {
+        let dir = temp_dir("t10");
+        let mut store = Store::open(dir.clone()).unwrap();
+        fs::write(dir.join("note.conflict.md"), "disk\n").unwrap();
+
+        let changes = store.refresh();
+        assert!(changes.added.is_empty());
+        assert!(store.notes.is_empty());
+        assert!(Store::open(dir.clone()).unwrap().notes.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -7,7 +7,9 @@
 //! turns them into inline [`HighlightStyle`] runs. The note file stays plain
 //! Markdown, and the formatting bar writes the same markers the keys do.
 
+use std::fs;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -21,7 +23,7 @@ use gpui_kit::*;
 
 use crate::hide;
 use crate::markdown::{self, Mark, Parsed};
-use crate::store::Store;
+use crate::store::{Note, Store, unused_path};
 use crate::theme;
 
 actions!(
@@ -37,6 +39,7 @@ actions!(
         Newer,
         Older,
         Quit,
+        RestoreNote,
         Strikethrough,
         TrashNote,
         Underline
@@ -64,6 +67,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pageup", Newer, None),
         KeyBinding::new("ctrl-pagedown", Older, None),
         KeyBinding::new("ctrl-shift-d", TrashNote, None),
+        KeyBinding::new("ctrl-shift-t", RestoreNote, None),
         KeyBinding::new("ctrl-b", Bold, None),
         KeyBinding::new("ctrl-i", Italic, None),
         KeyBinding::new("ctrl-h", Highlight, None),
@@ -90,6 +94,11 @@ pub struct Pad {
     /// Index into `store.notes` of the visible note.
     current: usize,
     save_state: SaveState,
+    /// The last trashed note, as `(trashed path, original path)`, so
+    /// `Ctrl+Shift+T` can put it back within this session.
+    last_trashed: Option<(PathBuf, PathBuf)>,
+    /// A transient footer line that outranks `save_state` until the next edit.
+    notice: Option<String>,
     focus_handle: FocusHandle,
     editor: Entity<EditorState>,
     save_task: Option<Task<()>>,
@@ -120,6 +129,8 @@ impl Pad {
             store,
             current: 0,
             save_state: SaveState::Clean,
+            last_trashed: None,
+            notice: None,
             focus_handle: cx.focus_handle(),
             editor,
             save_task: None,
@@ -129,13 +140,80 @@ impl Pad {
         this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    // Only take focus back. The caret stays where the user left
-                    // it, so Alt-Tab back or SUPER+N does not jump to the end.
-                    this.editor
-                        .update(cx, |editor, cx| editor.focus(window, cx));
+                    this.on_activate(window, cx);
                 }
             }));
         this
+    }
+
+    /// On window activation, pick up outside edits, then take focus back.
+    ///
+    /// Refresh runs even with an edit pending, so a note changed in another
+    /// editor is never silently overwritten by the pad's next keystroke: the
+    /// pad either reloads the disk version or keeps its own and writes the
+    /// disk version to a conflict copy.
+    fn on_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_up_changes(window, cx);
+        // The caret stays where the user left it, so Alt-Tab back or SUPER+N
+        // does not jump to the end. A note that was actually reloaded above
+        // lands at the end through `load`.
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Re-read the notes directory and reconcile it with the open note.
+    ///
+    /// A changed file with no pad edit reloads. A changed file with an unsaved
+    /// pad edit keeps the pad's text and copies the disk version to
+    /// `<name>.conflict.md`. New files join the list.
+    fn pick_up_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self
+            .store
+            .notes
+            .get(self.current)
+            .map(|note| note.body.clone());
+        let editor_text = self.editor.read(cx).value().to_string();
+        let changes = self.store.refresh();
+        if changes.modified.is_empty() {
+            return;
+        }
+        for (ix, disk_body) in changes.modified {
+            if ix != self.current {
+                continue;
+            }
+            let pad_changed = before.as_deref() != Some(editor_text.as_str());
+            if pad_changed {
+                self.write_conflict(ix, &disk_body, cx);
+            } else {
+                self.load(ix, window, cx);
+            }
+        }
+    }
+
+    /// Save the disk version of a note the pad also changed to a conflict file.
+    fn write_conflict(&mut self, ix: usize, disk_body: &str, cx: &mut Context<Self>) {
+        let Some(name) = self.store.notes[ix]
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+        else {
+            return;
+        };
+        let target = unused_path(&self.store.dir, &conflict_name(&name));
+        let saved = match fs::write(&target, disk_body) {
+            Ok(()) => target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            Err(err) => {
+                self.save_state = SaveState::Failed(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.notice = Some(format!("changed on disk; saved as {saved}"));
+        cx.notify();
     }
 
     fn on_editor_event(
@@ -147,6 +225,7 @@ impl Pad {
     ) {
         match event {
             InputEvent::Change => {
+                self.notice = None;
                 self.save_state = SaveState::Pending;
                 self.save_task = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(SAVE_DELAY).await;
@@ -240,16 +319,66 @@ impl Pad {
             cx.notify();
             return;
         }
-        if let Err(err) = self.store.trash(ix) {
-            self.save_state = SaveState::Failed(err.to_string());
-            cx.notify();
-            return;
-        }
+        let original = self.store.notes[ix].path.clone();
+        let trashed = match self.store.trash(ix) {
+            Ok(trashed) => trashed,
+            Err(err) => {
+                self.save_state = SaveState::Failed(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.last_trashed = Some((trashed, original));
         if self.store.notes.is_empty() {
             self.store.create();
         }
         let ix = ix.min(self.store.notes.len() - 1);
         self.load(ix, window, cx);
+        self.notice = Some("moved to trash; Ctrl+Shift+T restores".into());
+        cx.notify();
+    }
+
+    /// Put the last trashed note back, under its original name when it is free.
+    fn restore_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((trashed, original)) = self.last_trashed.clone() else {
+            return;
+        };
+        if !trashed.is_file() {
+            self.last_trashed = None;
+            self.notice = Some("nothing to restore".into());
+            cx.notify();
+            return;
+        }
+        let name = original
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let target = if original.exists() {
+            unused_path(&self.store.dir, &name)
+        } else {
+            original
+        };
+        if let Err(err) = fs::rename(&trashed, &target) {
+            self.save_state = SaveState::Failed(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.last_trashed = None;
+        let body = fs::read_to_string(&target).unwrap_or_default();
+        let modified = fs::metadata(&target)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        self.store.notes.insert(
+            0,
+            Note {
+                path: target,
+                body,
+                modified,
+            },
+        );
+        self.load(0, window, cx);
+        self.notice = Some(format!("restored {name}"));
+        cx.notify();
     }
 
     fn hide_pad(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -553,6 +682,14 @@ fn outdent_line(line: &str) -> String {
         .to_string()
 }
 
+/// The conflict-copy name for a note file: `new.md` -> `new.conflict.md`.
+fn conflict_name(name: &str) -> String {
+    match Path::new(name).file_stem() {
+        Some(stem) => format!("{}.conflict.md", stem.to_string_lossy()),
+        None => format!("{name}.conflict.md"),
+    }
+}
+
 /// `range` brought inside `text` and onto character boundaries.
 fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
     let mut start = range.start.min(text.len());
@@ -714,12 +851,16 @@ impl Render for Pad {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.store.notes.len();
         let position = if count == 0 { 0 } else { self.current + 1 };
-        let status = match &self.save_state {
-            SaveState::Pending => div().child("editing"),
-            SaveState::Clean | SaveState::Saved => div().child("saved"),
-            SaveState::Failed(reason) => div()
-                .text_color(theme::warning())
-                .child(format!("save failed: {reason}")),
+        let status = if let Some(notice) = &self.notice {
+            div().child(notice.clone())
+        } else {
+            match &self.save_state {
+                SaveState::Pending => div().child("editing"),
+                SaveState::Clean | SaveState::Saved => div().child("saved"),
+                SaveState::Failed(reason) => div()
+                    .text_color(theme::warning())
+                    .child(format!("save failed: {reason}")),
+            }
         };
 
         let toolbar = h_flex()
@@ -791,6 +932,9 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &Newer, window, cx| this.switch(-1, window, cx)))
             .on_action(cx.listener(|this, _: &Older, window, cx| this.switch(1, window, cx)))
             .on_action(cx.listener(|this, _: &TrashNote, window, cx| this.trash_note(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &RestoreNote, window, cx| this.restore_note(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &Bold, window, cx| this.format_selection(BOLD, window, cx)),
             )
@@ -868,8 +1012,8 @@ mod tests {
     use super::{
         BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC,
         Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState, Strikethrough, UNDERLINE, Underline,
-        bind_keys, clamp_range, cycle_task_line, highlight_runs, indent_line, line_region,
-        markdown, outdent_line, remap_offset, toggle_line, unwrap,
+        bind_keys, clamp_range, conflict_name, cycle_task_line, highlight_runs, indent_line,
+        line_region, markdown, outdent_line, remap_offset, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -962,6 +1106,23 @@ mod tests {
     /// Dispatch a pad action the same way a key binding does.
     fn action<A: gpui_kit::Action>(window: WindowHandle<Root>, action: A, cx: &mut TestAppContext) {
         cx.dispatch_action(window.into(), action);
+        cx.run_until_parked();
+    }
+
+    /// Deactivate then reactivate the window, firing the activation observer.
+    fn reactivate(window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+    }
+
+    /// Run the activation reconcile path directly, without a window switch.
+    fn pick_up(pad: &Entity<Pad>, window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| {
+            pad.update(cx, |pad, cx| pad.pick_up_changes(window, cx));
+        })
+        .unwrap();
         cx.run_until_parked();
     }
 
@@ -1816,5 +1977,148 @@ mod tests {
             .find(|(range, _)| range == &(4..6))
             .expect("the opening marker run is present");
         assert_eq!(marker.1.color, Some(theme::muted_ink()));
+    }
+
+    #[gpui_kit::test]
+    fn activation_reloads_a_note_changed_on_disk(cx: &mut TestAppContext) {
+        let dir = dir("t-refresh1");
+        write_note(&dir, "new.md", "old body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        assert_eq!(value(&pad, cx), "old body");
+
+        reactivate(window, cx);
+        assert_eq!(
+            value(&pad, cx),
+            "old body",
+            "an unchanged file is left alone"
+        );
+
+        // Another editor rewrites the note while the pad is not looking.
+        write_note(&dir, "new.md", "new body", 3_000);
+        reactivate(window, cx);
+
+        assert_eq!(
+            value(&pad, cx),
+            "new body",
+            "a file changed on disk with no pad edit reloads"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn activation_adds_a_new_file_to_the_list(cx: &mut TestAppContext) {
+        let dir = dir("t-refresh2");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        assert_eq!(count(&pad, cx), 1);
+
+        write_note(&dir, "dropped.md", "dropped", 3_000);
+        reactivate(window, cx);
+
+        assert_eq!(count(&pad, cx), 2, "the dropped file joins the list");
+        let names: Vec<String> = pad.read_with(cx, |pad, _| {
+            pad.store
+                .notes
+                .iter()
+                .map(|n| n.path.file_name().unwrap().to_string_lossy().to_string())
+                .collect()
+        });
+        assert!(names.contains(&"dropped.md".to_string()));
+        assert_eq!(value(&pad, cx), "body", "the visible note does not move");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_conflicting_edit_keeps_the_pads_text_and_saves_the_disk_version(cx: &mut TestAppContext) {
+        let dir = dir("t-refresh3");
+        write_note(&dir, "new.md", "old body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // The pad has an unsaved edit when the file changes underneath it.
+        type_text(window, "!", cx);
+        assert_eq!(value(&pad, cx), "old body!");
+        write_note(&dir, "new.md", "disk version", 3_000);
+        pick_up(&pad, window, cx);
+
+        assert_eq!(
+            value(&pad, cx),
+            "old body!",
+            "the pad keeps its own text on a conflict"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("new.conflict.md")).unwrap(),
+            "disk version",
+            "the disk version is written beside the note"
+        );
+        pad.read_with(cx, |pad, _| {
+            assert!(pad.notice.is_some(), "the footer reports the conflict");
+        });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_shift_t_restores_a_trashed_note(cx: &mut TestAppContext) {
+        let dir = dir("t-restore1");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-shift-d", cx);
+        assert!(!dir.join("new.md").exists());
+        assert!(dir.join(".trash/new.md").exists());
+        assert_eq!(count(&pad, cx), 1);
+        assert_eq!(value(&pad, cx), "old body\n");
+        pad.read_with(cx, |pad, _| {
+            assert!(pad.notice.is_some(), "the footer offers the restore");
+        });
+
+        press(window, "ctrl-shift-t", cx);
+
+        assert!(dir.join("new.md").exists(), "the file comes back");
+        assert!(!dir.join(".trash/new.md").exists());
+        assert_eq!(count(&pad, cx), 2);
+        assert_eq!(value(&pad, cx), "new body\n", "the restored note is shown");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn restore_uses_a_free_name_when_the_original_is_taken(cx: &mut TestAppContext) {
+        let dir = dir("t-restore2");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-shift-d", cx);
+        // A new file takes the original name before the restore.
+        write_note(&dir, "new.md", "taken\n", 3_000);
+
+        press(window, "ctrl-shift-t", cx);
+
+        assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "taken\n");
+        assert!(
+            dir.join("new-2.md").exists(),
+            "the restore takes a free name"
+        );
+        assert_eq!(value(&pad, cx), "new body\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conflict_name_marks_the_copy_beside_the_note() {
+        assert_eq!(
+            conflict_name("20261003-192651.md"),
+            "20261003-192651.conflict.md"
+        );
+        assert_eq!(conflict_name("new.md"), "new.conflict.md");
     }
 }
