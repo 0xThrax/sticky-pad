@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::base::{SelectionFormat, TextView, TextViewState, TextViewStyle};
+use gpui_kit::base::{
+    MarkdownNode, MarkdownParseContext, MarkdownPlugin, RangeHighlight, SelectionFormat, TextView,
+    TextViewState, TextViewStyle, markdown_ast,
+};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, FoldRange, HighlightStyleResolver, IndentInline, InputEdit,
@@ -112,6 +115,13 @@ pub struct Pad {
     editor: Entity<EditorState>,
     /// The rendered Markdown shown while the window is not focused.
     at_rest: Entity<TextViewState>,
+    /// Display source last handed to [`Pad::at_rest`], with the offset map the
+    /// at-rest click path uses to translate back to the editor buffer.
+    at_rest_display: AtRestDisplay,
+    /// The rendered text the last range highlights were computed against, so a
+    /// parse landing after the swap repaints them exactly once. `None` means no
+    /// highlight has been applied to the current content yet.
+    at_rest_highlighted: Option<String>,
     /// Scroll position of the at-rest view, carried from the editor on blur.
     at_rest_scroll: ScrollHandle,
     /// Whether the pad window holds OS focus. While false the at-rest
@@ -159,6 +169,8 @@ impl Pad {
             focus_handle: cx.focus_handle(),
             editor,
             at_rest,
+            at_rest_display: AtRestDisplay::new(""),
+            at_rest_highlighted: None,
             at_rest_scroll: ScrollHandle::new(),
             focused: true,
             reveal,
@@ -170,6 +182,14 @@ impl Pad {
         // the rendered Markdown now in case an observe callback has not run.
         this.sync_reveal(cx);
         this.refresh_at_rest(cx);
+        // A full replacement over the synchronous parse threshold parses in the
+        // background, so the rendered text the highlights index is not ready
+        // when `refresh_at_rest` runs. Re-run them once that parse lands.
+        let at_rest = this.at_rest.clone();
+        this._subscriptions
+            .push(cx.observe(&at_rest, |this, _state, cx| {
+                this.sync_at_rest_highlights(cx)
+            }));
         this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -196,10 +216,48 @@ impl Pad {
     /// an unsaved edit shows at rest. It is refreshed on the focus swap rather
     /// than on every keystroke, which keeps the extra Markdown parse off the
     /// typing path; nothing writes to disk here.
+    ///
+    /// The buffer is handed over as a *display source*: paired `==highlight==`
+    /// delimiters are dropped so the rendered view shows the highlight rather
+    /// than the markers, while the offset map back to the buffer is kept for
+    /// the click path (see [`AtRestDisplay`]). Unpaired markers are left alone
+    /// and render literally.
     fn refresh_at_rest(&mut self, cx: &mut Context<Self>) {
         let body = self.editor.read(cx).value().to_string();
+        self.at_rest_display = AtRestDisplay::new(&body);
+        self.at_rest_highlighted = None;
+        let display = self.at_rest_display.text.clone();
         self.at_rest
-            .update(cx, |state, cx| state.set_text(&body, cx));
+            .update(cx, |state, cx| state.set_text(&display, cx));
+        self.sync_at_rest_highlights(cx);
+    }
+
+    /// Paint the at-rest highlight backgrounds for the current rendered text.
+    ///
+    /// [`TextViewState`] records no per-run source mapping for an application
+    /// to key a highlight on, so gpui-kit's documented path is to search the
+    /// rendered text and hand the ranges back. The highlighted content appears
+    /// in document order, so a forward cursor matches each run to the right
+    /// occurrence; a run whose rendered text cannot be located is left
+    /// unpainted rather than guessed at. Idempotent: it no-ops once the
+    /// rendered text it last painted is current, which also breaks the notify
+    /// loop from setting a highlight.
+    fn sync_at_rest_highlights(&mut self, cx: &mut Context<Self>) {
+        let rendered = self.at_rest.read(cx).rendered_text();
+        let text = rendered.as_str().to_string();
+        if self.at_rest_highlighted.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        let body = self.editor.read(cx).value().to_string();
+        let parsed = markdown::parse(&body);
+        let ranges = at_rest_highlight_ranges(&body, &parsed, &text);
+        let highlights = ranges
+            .into_iter()
+            .map(|range| RangeHighlight::new(range, theme::highlight()));
+        let applied = self
+            .at_rest
+            .update(cx, |state, cx| state.set_range_highlights(highlights, cx));
+        self.at_rest_highlighted = applied.ok().map(|()| text);
     }
 
     /// On window activation, pick up outside edits, then take focus back.
@@ -226,6 +284,14 @@ impl Pad {
     /// while the pad is unfocused. The editor's vertical scroll offset is
     /// carried to the at-rest container so a long note keeps roughly the same
     /// top line across the swap; see [`Pad::surface`] for the swap itself.
+    ///
+    /// A block-level restore was attempted and is not available: the editor's
+    /// `visible_row_range` returns *display* rows, which soft wrap splits and
+    /// the following `display_map` (that alone turns a row into a source
+    /// offset) is `pub(super)`, so there is no public row-to-offset anchor at
+    /// blur. The pixel carry is the line-based fallback and is what ships; the
+    /// two surfaces lay out to different heights, so the carried offset is
+    /// clamped to the rendered range.
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
         self.focused = false;
         self.refresh_at_rest(cx);
@@ -621,14 +687,16 @@ impl Pad {
     ///
     /// The [`TextView`] keeps a window-level selection, and
     /// [`TextViewState::selected_source_range`] maps its endpoints back to
-    /// Markdown source offsets. That mapping needs a non-empty rendered
-    /// selection: a click-drag or a multi-click yields one, a plain collapsed
-    /// click does not (`node.rs` returns `Unselected` when `start >= end`), which
-    /// the scout flagged as unverified. The pointer dispatch updates the
-    /// selection, so the read is deferred to the end of the current effect
+    /// offsets in the *display source* handed to it. Those are translated to
+    /// editor buffer offsets through [`AtRestDisplay`], which accounts for the
+    /// dropped `==` delimiters, so a drag lands on the buffer exactly.
+    ///
+    /// That mapping needs a non-empty rendered selection: a click-drag or a
+    /// multi-click yields one, a plain collapsed click does not (`node.rs`
+    /// returns `Unselected` when `start >= end`). The pointer dispatch updates
+    /// the selection, so the read is deferred to the end of the current effect
     /// cycle. When it yields nothing, the caret lands at the start of the
-    /// top-level block nearest the click ([`Pad::block_start_near`]); the PR
-    /// body records that as the honest limit.
+    /// top-level block nearest the click ([`Pad::block_start_near`]).
     fn on_at_rest_click(
         &mut self,
         position: Point<Pixels>,
@@ -637,7 +705,7 @@ impl Pad {
     ) {
         cx.defer_in(window, move |this, window, cx| {
             let caret = match this.at_rest.read(cx).selected_source_range() {
-                Some(range) => Some(range.start),
+                Some(range) => Some(this.at_rest_display.to_body(range.start)),
                 None => this.block_start_near(position, cx),
             };
             this.at_rest
@@ -654,29 +722,48 @@ impl Pad {
 
     /// The source offset at the start of the block nearest a click, best effort.
     ///
-    /// Used only when the rendered view cannot map the click itself. The click's
-    /// share of the rendered content height is applied to the note's source
-    /// lines, and the offset is snapped to the surrounding top-level block. It
-    /// follows headings poorly (a heading is taller than a body line), so it is
-    /// a placement aid, not an exact hit test.
+    /// Used only when the rendered view cannot map the click itself. The
+    /// rendered view exposes no public per-block or per-line geometry in this
+    /// configuration (its `ListState` is only populated when the view itself is
+    /// scrollable, and the `display_map` that would turn a row into a source
+    /// offset is `pub(super)`), so this cannot be an exact hit test. Instead it
+    /// follows the rendered blocks: the click's share of the rendered content
+    /// height is matched against each top-level block's estimated rendered
+    /// height, which weights a heading line above a body line and a wrapped
+    /// paragraph by its wrapped line count. The caret then lands on that
+    /// block's start. Wrapping is estimated from character count rather than
+    /// measured, so a click can still be off by a block on an unusually long or
+    /// narrow layout; the PR body records that as the remaining approximation.
     fn block_start_near(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let content = self.at_rest.read(cx).bounds();
         let body = self.editor.read(cx).value();
-        let lines = body.split('\n').count().max(1);
+        let blocks = markdown::blocks(&body);
+        if blocks.is_empty() {
+            return None;
+        }
+        let width = content.size.width.max(px(1.));
+        let heights: Vec<f32> = blocks
+            .iter()
+            .map(|block| estimate_block_height(&body[block.clone()], width))
+            .collect();
+        let total: f32 = heights.iter().sum();
+        if total <= 0. {
+            return blocks.first().map(|block| block.start);
+        }
         let local_y = (position.y - content.origin.y).max(px(0.));
         let share = if content.size.height > px(0.) {
             (local_y.as_f32() / content.size.height.as_f32()).clamp(0., 1.)
         } else {
             0.
         };
-        let line = ((share * lines.saturating_sub(1) as f32).round() as usize).min(lines - 1);
-        let offset = offset_of_line(&body, line).min(body.len());
-        let blocks = markdown::blocks(&body);
-        blocks
-            .iter()
-            .find(|block| block.start <= offset && offset < block.end)
-            .or_else(|| blocks.last())
-            .map(|block| block.start)
+        let mut acc = 0.;
+        for (block, height) in blocks.iter().zip(&heights) {
+            acc += *height;
+            if acc / total >= share {
+                return Some(block.start);
+            }
+        }
+        blocks.last().map(|block| block.start)
     }
 
     /// The unfocused rendering of the note, reading the in-memory buffer.
@@ -696,6 +783,7 @@ impl Pad {
             .child(
                 TextView::new(&self.at_rest)
                     .selectable(true)
+                    .plugin(LiteralUnderlineTag)
                     .style(at_rest_style())
                     .font_family(cx.theme().font_family.clone())
                     .text_size(px(AT_REST_BODY_PX)),
@@ -703,10 +791,199 @@ impl Pad {
     }
 }
 
+/// Renders a lone `<u>` or `</u>` literally at rest.
+///
+/// gpui-kit's Markdown renderer already underlines a *paired* `<u>...</u>` and
+/// consumes its tags. A tag with no partner reaches the parser as its own node
+/// and is dropped, so an unclosed `<u>` would silently lose text the note file
+/// holds. The editor keeps an unpaired tag literal, so this plugin does too:
+/// the tag is handed back as its own text. Paired tags never reach a plugin,
+/// because the renderer groups them first.
+struct LiteralUnderlineTag;
+
+impl MarkdownPlugin for LiteralUnderlineTag {
+    fn name(&self) -> &str {
+        "sticky-literal-u"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Html(html) = node else {
+            return None;
+        };
+        let tag = html.value.trim();
+        (tag.eq_ignore_ascii_case("<u>") || tag.eq_ignore_ascii_case("</u>"))
+            .then(|| MarkdownNode::new("sticky-literal-u", ()).text(tag.to_string()))
+    }
+}
+
+/// One top-level block's estimated rendered height, in body-line units.
+///
+/// A heading line is scaled by its rendered font size; a line is counted once
+/// per wrapped row, estimated from the block's character count against the
+/// rendered width. The estimate only orders blocks for
+/// [`Pad::block_start_near`]; it is never used to place text.
+fn estimate_block_height(text: &str, width: Pixels) -> f32 {
+    let chars_per_line = (width.as_f32() / (AT_REST_BODY_PX * 0.6)).max(1.);
+    let mut height = 0.;
+    for (ix, line) in text.split('\n').enumerate() {
+        let scale = if ix == 0 { heading_scale(line) } else { 1. };
+        let chars = line.chars().count().max(1) as f32;
+        let rows = (chars / chars_per_line).ceil().max(1.);
+        height += rows * scale;
+    }
+    height.max(1.)
+}
+
+/// The rendered font scale of `line` when it is a heading, else `1.0`.
+fn heading_scale(line: &str) -> f32 {
+    let hashes = line.bytes().take_while(|byte| *byte == b'#').count().min(6);
+    if hashes == 0 || !line[hashes..].starts_with(' ') {
+        return 1.;
+    }
+    AT_REST_HEADING_PX[hashes - 1] / AT_REST_BODY_PX
+}
+
+/// The editor buffer prepared for the at-rest [`TextView`], with an offset map.
+///
+/// The at-rest renderer shows the *formatted* note, so the `==highlight==`
+/// delimiters that the editor hides off the caret must go too. They are dropped
+/// here; every other byte is kept, so the map back to the buffer is exact for
+/// any offset that survives. Unpaired `==` is not a highlight (the editor's
+/// parser only pairs a boundary-delimited run) and is left literal.
+///
+/// `SelectionFormat::Source` copy reads this display source, so a copied range
+/// omits the dropped delimiters; the PR body records that.
+struct AtRestDisplay {
+    /// The body with each paired `==` delimiter removed.
+    text: String,
+    /// `(display offset, body offset)` at the start of each kept run, ascending.
+    /// A body offset inside a run is found by adding the distance from its start.
+    runs: Vec<(usize, usize)>,
+}
+
+impl AtRestDisplay {
+    fn new(body: &str) -> Self {
+        let parsed = markdown::parse(body);
+        let mut deletions: Vec<Range<usize>> = Vec::new();
+        for (span, mark) in &parsed.content {
+            if *mark != Mark::Highlight || span.start < 2 {
+                continue;
+            }
+            if body.get(span.start - 2..span.start) == Some("==")
+                && body.get(span.end..span.end + 2) == Some("==")
+            {
+                deletions.push(span.start - 2..span.start);
+                deletions.push(span.end..span.end + 2);
+            }
+        }
+        deletions.sort_by_key(|range| range.start);
+
+        let mut text = String::with_capacity(body.len());
+        let mut runs = Vec::new();
+        let mut cursor = 0;
+        for deletion in &deletions {
+            if deletion.start < cursor {
+                continue; // A marker already removed; never expected, but safe.
+            }
+            if deletion.start > cursor {
+                runs.push((text.len(), cursor));
+                text.push_str(&body[cursor..deletion.start]);
+            }
+            cursor = deletion.end;
+        }
+        if cursor < body.len() {
+            runs.push((text.len(), cursor));
+            text.push_str(&body[cursor..]);
+        }
+        if runs.is_empty() {
+            runs.push((0, 0));
+        }
+        Self { text, runs }
+    }
+
+    /// The editor buffer offset for an offset in [`Self::text`].
+    fn to_body(&self, at: usize) -> usize {
+        match self.runs.binary_search_by_key(&at, |(display, _)| *display) {
+            Ok(ix) => self.runs[ix].1,
+            Err(0) => 0,
+            Err(ix) => {
+                let (display, body) = self.runs[ix - 1];
+                body + (at - display)
+            }
+        }
+    }
+}
+
+/// The rendered-text ranges to paint with the highlight background.
+///
+/// `body` is the editor buffer, `parsed` its marks, and `rendered` the text the
+/// at-rest view actually shows. Each highlight run's content is looked up in
+/// `rendered` from a forward cursor, so identical runs map to the occurrences in
+/// document order. A run whose rendered form cannot be found (an entity or
+/// escape the search does not reproduce) is skipped rather than mis-painted.
+fn at_rest_highlight_ranges(body: &str, parsed: &Parsed, rendered: &str) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = parsed
+        .content
+        .iter()
+        .filter(|(_, mark)| *mark == Mark::Highlight)
+        .map(|(span, _)| span.clone())
+        .collect();
+    spans.sort_by_key(|span| span.start);
+
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    for span in spans {
+        let Some(inner) = body.get(span.clone()) else {
+            continue;
+        };
+        // The rendered form drops any nested markers (bold, code, ...), so the
+        // first needle is the inner text with those markers removed.
+        let mut nested: Vec<&Range<usize>> = parsed
+            .markers
+            .iter()
+            .filter(|marker| marker.start >= span.start && marker.end <= span.end)
+            .collect();
+        nested.sort_by_key(|marker| marker.start);
+        let mut clean = String::with_capacity(inner.len());
+        let mut at = span.start;
+        for marker in nested {
+            if marker.start > at {
+                clean.push_str(&body[at..marker.start]);
+            }
+            at = marker.end;
+        }
+        if at < span.end {
+            clean.push_str(&body[at..span.end]);
+        }
+
+        for candidate in [clean.as_str(), inner] {
+            if candidate.is_empty() {
+                continue;
+            }
+            if let Some(pos) = rendered[cursor..].find(candidate) {
+                let start = cursor + pos;
+                ranges.push(start..start + candidate.len());
+                cursor = start + candidate.len();
+                break;
+            }
+        }
+    }
+    ranges
+}
+
 /// Body text size shared by both surfaces, in pixels.
 const AT_REST_BODY_PX: f32 = 16.;
 /// Rendered heading sizes for H1..H6, kept near the body so a heading line
 /// reflows as little as possible when the editor takes focus.
+///
+/// The captain has not yet judged this scale against the 16 px body and may
+/// want it changed, so it lives here as the one place the numbers appear: the
+/// heading style in [`at_rest_style`] and the click estimate in
+/// [`estimate_block_height`] both read it, and nothing else hardcodes a size.
 const AT_REST_HEADING_PX: [f32; 6] = [22., 19., 17.5, 16.5, 16., 16.];
 
 /// The editing surface the pad paints; see [`Pad::surface`].
@@ -1432,20 +1709,6 @@ impl Render for Pad {
     }
 }
 
-/// The byte offset where source line `line` (0-based) begins.
-///
-/// Counts the lines before it, so an out-of-range line clamps to the text end.
-fn offset_of_line(text: &str, line: usize) -> usize {
-    let mut offset = 0;
-    for (ix, part) in text.split('\n').enumerate() {
-        if ix == line {
-            return offset;
-        }
-        offset += part.len() + 1;
-    }
-    text.len()
-}
-
 /// Cursor position at the end of `text`.
 fn end_position(text: &str) -> Position {
     let mut line = 0u32;
@@ -1476,10 +1739,11 @@ mod tests {
     };
 
     use super::{
-        AT_REST_BODY_PX, AT_REST_HEADING_PX, BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX,
-        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState,
-        Strikethrough, Surface, UNDERLINE, Underline, bind_keys, clamp_range, conflict_name,
-        cycle_task_line, highlight_runs, highlight_runs_reference, indent_line, line_region,
+        AT_REST_BODY_PX, AT_REST_HEADING_PX, AtRestDisplay, BOLD, BULLET_PREFIX, Bold, Bullet,
+        HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, SAVE_DELAY,
+        STRIKETHROUGH, SaveState, Strikethrough, Surface, UNDERLINE, Underline,
+        at_rest_highlight_ranges, bind_keys, clamp_range, conflict_name, cycle_task_line,
+        estimate_block_height, highlight_runs, highlight_runs_reference, indent_line, line_region,
         markdown, outdent_line, remap_offset, toggle_heading_line, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
@@ -2959,6 +3223,96 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_at_rest_view_formats_highlight_and_underline(cx: &mut TestAppContext) {
+        let body = "a ==hi== b\n\nx <u>under</u> y\n";
+        let dir = dir("t-at-rest-ext");
+        write_note(&dir, "new.md", body, 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        focus(window, cx);
+        blur(window, cx);
+        let rendered = at_rest_text(&pad, cx);
+        assert!(
+            rendered.contains("hi") && !rendered.contains("=="),
+            "a paired highlight renders its content, not its markers: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("under") && !rendered.contains("<u>") && !rendered.contains("</u>"),
+            "a paired underline renders its content, not its tags: {rendered:?}"
+        );
+        assert!(
+            pad.read_with(cx, |pad, _| pad.at_rest_highlighted.is_some()),
+            "the highlight background is applied to the current rendered text"
+        );
+        let ranges = at_rest_highlight_ranges(body, &markdown::parse(body), &rendered);
+        assert!(
+            !ranges.is_empty(),
+            "the highlight run is located in the rendered text: {rendered:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn unpaired_at_rest_markers_stay_literal(cx: &mut TestAppContext) {
+        let dir = dir("t-at-rest-unpaired");
+        write_note(&dir, "new.md", "a ==open b\n\nx <u>open y\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        focus(window, cx);
+        blur(window, cx);
+        let rendered = at_rest_text(&pad, cx);
+        assert!(
+            rendered.contains("==open"),
+            "an unpaired == stays literal at rest: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("<u>open"),
+            "an unpaired <u> stays literal at rest: {rendered:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_at_rest_maps_through_the_highlight_display_source(cx: &mut TestAppContext) {
+        // The first byte of the line is a dropped `==`, so a display offset and
+        // its buffer offset differ for the whole line. A drag near the line
+        // start still lands on a real buffer byte, not on a dropped marker.
+        let body = "==lead== then plain text stretches across the rest of the line\n";
+        let dir = dir("t-at-rest-hl-drag");
+        write_note(&dir, "new.md", body, 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        focus(window, cx);
+        blur(window, cx);
+        draw(window, cx);
+
+        let bounds = cx
+            .update_window(window.into(), |_, window, _| {
+                window.find("at-rest").bounds()
+            })
+            .unwrap();
+        let from = gpui_kit::point(bounds.left() + px(8.), bounds.top() + px(8.));
+        let to = gpui_kit::point(bounds.left() + px(160.), bounds.top() + px(8.));
+        cx.update_window(window.into(), |_, window, cx| window.drag(from, to, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let dragged = selected(&pad, cx);
+        assert!(
+            dragged.start > 0,
+            "the drag maps into the buffer: {dragged:?}"
+        );
+        assert!(
+            body.is_char_boundary(dragged.start) && dragged.start < body.len(),
+            "the caret lands on a buffer boundary: {dragged:?}"
+        );
+        assert!(
+            !body[dragged.start..].starts_with("==") && !body[dragged.start..].starts_with("</"),
+            "the caret never lands inside a dropped marker: {dragged:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn the_at_rest_view_renders_the_unsaved_buffer_and_writes_nothing(cx: &mut TestAppContext) {
         let dir = dir("t-at-rest-buffer");
         write_note(&dir, "new.md", "old body\n", 2_000);
@@ -3118,6 +3472,85 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_display_source_drops_paired_highlight_markers_and_maps_back() {
+        let body = "a ==hi== b and ==open\n";
+        let display = AtRestDisplay::new(body);
+        assert_eq!(display.text, "a hi b and ==open\n");
+        // A surviving byte maps to the same byte in the buffer.
+        let hi = display.text.find("hi").unwrap();
+        assert_eq!(&body[display.to_body(hi)..display.to_body(hi) + 2], "hi");
+        // The byte right after the dropped markers is not shifted onto them.
+        let b = display.text.find("b and").unwrap();
+        assert_eq!(&body[display.to_body(b)..display.to_body(b) + 5], "b and");
+    }
+
+    #[test]
+    fn an_exact_display_offset_maps_onto_its_own_buffer_byte() {
+        let body = "x ==a== y\n";
+        let display = AtRestDisplay::new(body);
+        assert_eq!(display.text, "x a y\n");
+        for (at, byte) in display.text.char_indices() {
+            assert_eq!(
+                body.as_bytes()[display.to_body(at)],
+                byte as u8,
+                "display offset {at} maps onto the wrong buffer byte"
+            );
+        }
+    }
+
+    #[test]
+    fn highlight_ranges_follow_the_rendered_text_in_order() {
+        let body = "a ==hi== b and ==two== c\n";
+        let parsed = markdown::parse(body);
+        let rendered = "a hi b and two c\n";
+        let ranges = at_rest_highlight_ranges(body, &parsed, rendered);
+        assert_eq!(ranges, vec![2..4, 11..14]);
+        assert_eq!(&rendered[2..4], "hi");
+        assert_eq!(&rendered[11..14], "two");
+    }
+
+    #[test]
+    fn a_nested_marker_inside_a_highlight_is_trimmed_from_the_needle() {
+        let body = "==**hi**==\n";
+        let parsed = markdown::parse(body);
+        let rendered = "hi\n";
+        assert_eq!(
+            at_rest_highlight_ranges(body, &parsed, rendered),
+            vec![0..2]
+        );
+    }
+
+    #[test]
+    fn unpaired_highlight_yields_no_range() {
+        let body = "a ==open b\n";
+        let parsed = markdown::parse(body);
+        let rendered = "a ==open b\n";
+        assert!(at_rest_highlight_ranges(body, &parsed, rendered).is_empty());
+    }
+
+    #[test]
+    fn a_heading_block_weighs_more_than_a_plain_line() {
+        let width = px(560.);
+        let heading = estimate_block_height("# Title\n", width);
+        let plain = estimate_block_height("Title\n", width);
+        assert!(
+            heading > plain,
+            "a heading block must weigh more than a same-text body line: {heading} vs {plain}"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_paragraph_weighs_more_than_a_short_one() {
+        let width = px(200.);
+        let long = estimate_block_height(&"word ".repeat(40), width);
+        let short = estimate_block_height("word\n", width);
+        assert!(
+            long > short,
+            "wrapped text must weigh more: {long} vs {short}"
+        );
     }
 
     #[test]
