@@ -459,8 +459,7 @@ impl Pad {
             let text = editor.value().to_string();
             let caret = clamp_range(&text, editor.selected_range());
             let region = line_region(&text, caret.clone());
-            let first = text[region.clone()].split('\n').next().unwrap_or_default();
-            if markdown::list_prefix(first).is_none() {
+            if markdown::list_prefix_at(&text, region.start).is_none() {
                 return false;
             }
             let transform = move |line: &str| {
@@ -578,7 +577,7 @@ fn continue_list(
     let line_start = text[..caret].rfind('\n').map_or(0, |ix| ix + 1);
     let line_end = text[caret..].find('\n').map_or(text.len(), |ix| caret + ix);
     let line = &text[line_start..line_end];
-    let Some((indent, marker, next_marker)) = markdown::list_prefix(line) else {
+    let Some((indent, marker, next_marker)) = markdown::list_prefix_at(text, line_start) else {
         return false;
     };
     let content = &line[indent.len() + marker.len()..];
@@ -671,7 +670,14 @@ fn toggle_heading_line(line: &str) -> String {
 }
 
 /// Move one line through plain, `- [ ] `, and `- [x] `.
+///
+/// A heading line is left alone: adding a task marker would read as a task
+/// whose text starts with a literal `#`, so Ctrl+Enter on a heading does
+/// nothing rather than mangling it.
 fn cycle_task_line(line: &str) -> String {
+    if markdown::heading_marker(line).is_some() {
+        return line.to_string();
+    }
     let Some((indent, marker, _)) = markdown::list_prefix(line) else {
         return format!("- [ ] {line}");
     };
@@ -1791,6 +1797,18 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn probe_cycle_task_leaves_a_heading_alone() {
+        assert_eq!(cycle_task_line("# Title"), "# Title");
+        assert_eq!(cycle_task_line("## Sub"), "## Sub");
+        assert_eq!(cycle_task_line("###### Six"), "###### Six");
+        // A `#` with no space is not a heading, so it cycles as a plain line.
+        assert_eq!(cycle_task_line("#hashtag"), "- [ ] #hashtag");
+        // The plain-line cycle is unchanged.
+        assert_eq!(cycle_task_line("milk"), "- [ ] milk");
+        assert_eq!(cycle_task_line("- milk"), "- [ ] milk");
+    }
+
     #[gpui_kit::test]
     fn ctrl_enter_cycles_a_line_through_checklist_states(cx: &mut TestAppContext) {
         let dir = dir("t-check1");
@@ -1810,6 +1828,24 @@ mod tests {
             fs::read_to_string(dir.join("new.md")).unwrap(),
             "buy milk",
             "the cycle saves at once"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_leaves_a_heading_alone(cx: &mut TestAppContext) {
+        let dir = dir("t-check-heading");
+        write_note(&dir, "new.md", "# Title", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-enter", cx);
+
+        assert_eq!(
+            value(&pad, cx),
+            "# Title",
+            "a heading is not turned into a task with a literal `#`"
         );
 
         fs::remove_dir_all(&dir).unwrap();
