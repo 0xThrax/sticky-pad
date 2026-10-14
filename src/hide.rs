@@ -25,16 +25,25 @@ pub fn request() {
 }
 
 /// Run `sticky-pad-toggle <arg>` detached, if a Hyprland session is present.
+///
+/// The pad is resident, so a dropped `Child` would stay a zombie for the whole
+/// session. A short-lived thread waits on it and reaps the entry as soon as the
+/// toggle exits.
 pub fn spawn_toggle(arg: &str) {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
         return;
     }
-    let _ = Command::new(script_path())
+    let child = Command::new(script_path())
         .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// Prefer a `sticky-pad-toggle` next to this binary, then one on `PATH`.

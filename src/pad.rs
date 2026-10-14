@@ -71,15 +71,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-x", Strikethrough, None),
         KeyBinding::new("ctrl-shift-8", Bullet, None),
         KeyBinding::new("ctrl-shift-1", Heading, None),
+        KeyBinding::new("ctrl-*", Bullet, None),
+        KeyBinding::new("ctrl-!", Heading, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum SaveState {
     Clean,
     Pending,
     Saved,
+    Failed(String),
 }
 
 pub struct Pad {
@@ -155,17 +158,22 @@ impl Pad {
 
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.save_task = None;
-        self.persist(cx);
-        self.save_state = SaveState::Saved;
+        match self.persist(cx) {
+            Ok(()) => self.save_state = SaveState::Saved,
+            Err(reason) => self.save_state = SaveState::Failed(reason),
+        }
         cx.notify();
     }
 
     /// Write the editor to disk if the current note still exists.
-    fn persist(&mut self, cx: &App) {
+    fn persist(&mut self, cx: &App) -> Result<(), String> {
         if self.store.notes.get(self.current).is_some() {
             let body = self.editor.read(cx).value().to_string();
-            let _ = self.store.save(self.current, &body);
+            self.store
+                .save(self.current, &body)
+                .map_err(|err| err.to_string())?;
         }
+        Ok(())
     }
 
     /// Save the current note, then prune it when blank. Keeps `current` valid.
@@ -176,7 +184,10 @@ impl Pad {
         let ix = self.current.min(self.store.notes.len() - 1);
         self.current = ix;
         let body = self.editor.read(cx).value().to_string();
-        let _ = self.store.save(ix, &body);
+        if let Err(reason) = self.store.save(ix, &body).map_err(|err| err.to_string()) {
+            self.save_state = SaveState::Failed(reason);
+            return;
+        }
         if body.trim().is_empty() && self.store.prune_empty(ix) {
             if self.store.notes.is_empty() {
                 self.store.create();
@@ -189,7 +200,9 @@ impl Pad {
         let body = self.store.notes[ix].body.clone();
         let position = end_position(&body);
         self.current = ix;
-        self.save_state = SaveState::Clean;
+        if !matches!(self.save_state, SaveState::Failed(_)) {
+            self.save_state = SaveState::Clean;
+        }
         self.editor.update(cx, |editor, cx| {
             editor.set_value(body, window, cx);
             editor.set_cursor_position(position, window, cx);
@@ -227,8 +240,16 @@ impl Pad {
         }
         self.save_task = None;
         let ix = self.current.min(self.store.notes.len() - 1);
-        self.persist(cx);
-        let _ = self.store.trash(ix);
+        if let Err(reason) = self.persist(cx) {
+            self.save_state = SaveState::Failed(reason);
+            cx.notify();
+            return;
+        }
+        if let Err(err) = self.store.trash(ix) {
+            self.save_state = SaveState::Failed(err.to_string());
+            cx.notify();
+            return;
+        }
         if self.store.notes.is_empty() {
             self.store.create();
         }
@@ -240,7 +261,9 @@ impl Pad {
         self.save_task = None;
         self.flush_current(cx);
         hide::request();
-        self.save_state = SaveState::Saved;
+        if !matches!(self.save_state, SaveState::Failed(_)) {
+            self.save_state = SaveState::Saved;
+        }
         cx.notify();
     }
 
@@ -527,9 +550,12 @@ impl Render for Pad {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.store.notes.len();
         let position = if count == 0 { 0 } else { self.current + 1 };
-        let label = match self.save_state {
-            SaveState::Pending => "editing",
-            SaveState::Clean | SaveState::Saved => "saved",
+        let status = match &self.save_state {
+            SaveState::Pending => div().child("editing"),
+            SaveState::Clean | SaveState::Saved => div().child("saved"),
+            SaveState::Failed(reason) => div()
+                .text_color(theme::warning())
+                .child(format!("save failed: {reason}")),
         };
 
         let toolbar = h_flex()
@@ -624,7 +650,7 @@ impl Render for Pad {
                     .text_size(px(12.))
                     .text_color(theme::muted_ink())
                     .child(format!("{position} / {count}"))
-                    .child(label),
+                    .child(status),
             )
     }
 }
@@ -660,8 +686,9 @@ mod tests {
 
     use super::{
         BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC,
-        Italic, Pad, SAVE_DELAY, STRIKETHROUGH, Strikethrough, UNDERLINE, Underline, bind_keys,
-        clamp_range, highlight_runs, line_region, markdown, remap_offset, toggle_line, unwrap,
+        Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState, Strikethrough, UNDERLINE, Underline,
+        bind_keys, clamp_range, highlight_runs, line_region, markdown, remap_offset, toggle_line,
+        unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -840,6 +867,53 @@ mod tests {
         assert!(body.ends_with("hello"), "body not saved at once: {body:?}");
         assert_eq!(HIDE_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(value(&pad, cx), "new body\nhello");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_save_is_shown_and_the_next_edit_retries_it(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = dir("t-fail");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // A read-only notes directory makes the atomic write fail.
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&dir, perms).unwrap();
+
+        type_text(window, "!", cx);
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        pad.read_with(cx, |pad, _| {
+            assert!(
+                matches!(&pad.save_state, SaveState::Failed(_)),
+                "a failed save must not read as saved, state was {:?}",
+                pad.save_state
+            );
+        });
+
+        // Restoring the directory lets the next edit's debounce save succeed.
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&dir, perms).unwrap();
+
+        type_text(window, "?", cx);
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        pad.read_with(cx, |pad, _| {
+            assert!(
+                matches!(&pad.save_state, SaveState::Saved),
+                "a later save must clear the failure, state was {:?}",
+                pad.save_state
+            );
+        });
+        assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "body!?");
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1047,6 +1121,35 @@ mod tests {
             selected(&pad, cx),
             0..4,
             "the selection follows the word it covered"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_bullet_and_heading_keys_fire_as_a_us_keyboard_sends_them(cx: &mut TestAppContext) {
+        // On a US layout gpui reads Ctrl+Shift+8 as `ctrl-*` and drops Shift
+        // for symbol keys, so the binding must match the translated keystroke.
+        // The action-level tests above never pressed a key and missed this.
+        let dir = dir("t-keys");
+        write_note(&dir, "new.md", "milk\neggs", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 0..9, cx);
+        press(window, "ctrl-*", cx);
+        assert_eq!(value(&pad, cx), "- milk\n- eggs");
+
+        press(window, "ctrl-*", cx);
+        assert_eq!(value(&pad, cx), "milk\neggs", "the same key toggles off");
+
+        select(&pad, 0..9, cx);
+        press(window, "ctrl-!", cx);
+        assert_eq!(value(&pad, cx), "# milk\n# eggs");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "# milk\n# eggs",
+            "the key saves at once, like the toolbar"
         );
 
         fs::remove_dir_all(&dir).unwrap();
