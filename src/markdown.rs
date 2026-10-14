@@ -152,7 +152,7 @@ pub fn blocks_touched(source: &str, selection: &Range<usize>) -> Vec<Range<usize
 }
 
 /// Top-level block byte ranges of `source`, in source order.
-fn blocks(source: &str) -> Vec<Range<usize>> {
+pub(crate) fn blocks(source: &str) -> Vec<Range<usize>> {
     let mut blocks: Vec<Range<usize>> = Vec::new();
     let mut paragraph: Option<Range<usize>> = None;
     let mut fence: Option<usize> = None;

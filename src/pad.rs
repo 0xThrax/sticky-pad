@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::{SelectionFormat, TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, FoldRange, HighlightStyleResolver, IndentInline, InputEdit,
@@ -109,6 +110,13 @@ pub struct Pad {
     notice: Option<String>,
     focus_handle: FocusHandle,
     editor: Entity<EditorState>,
+    /// The rendered Markdown shown while the window is not focused.
+    at_rest: Entity<TextViewState>,
+    /// Scroll position of the at-rest view, carried from the editor on blur.
+    at_rest_scroll: ScrollHandle,
+    /// Whether the pad window holds OS focus. While false the at-rest
+    /// [`TextView`] replaces the editor; see [`Pad::surface`].
+    focused: bool,
     /// The editor selection, mirrored for the highlighter. See [`SharedReveal`].
     reveal: SharedReveal,
     save_task: Option<Task<()>>,
@@ -137,6 +145,11 @@ impl Pad {
             cx.observe(&editor, |this, _editor, cx| this.sync_reveal(cx)),
             cx.on_release(|this, cx| this.flush_current(cx)),
         ];
+        let at_rest = cx.new(|cx| {
+            TextViewState::markdown("", cx)
+                .selectable(true)
+                .selection_format(SelectionFormat::Source)
+        });
         let mut this = Self {
             store,
             current: 0,
@@ -145,18 +158,24 @@ impl Pad {
             notice: None,
             focus_handle: cx.focus_handle(),
             editor,
+            at_rest,
+            at_rest_scroll: ScrollHandle::new(),
+            focused: true,
             reveal,
             save_task: None,
             _subscriptions: subscriptions,
         };
         this.load(0, window, cx);
-        // `load` seeds the editor before its first draw; mirror the caret now in
-        // case the observe callback has not run yet.
+        // `load` seeds the editor before its first draw; mirror the caret and
+        // the rendered Markdown now in case an observe callback has not run.
         this.sync_reveal(cx);
+        this.refresh_at_rest(cx);
         this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.on_activate(window, cx);
+                } else {
+                    this.on_deactivate(cx);
                 }
             }));
         this
@@ -171,6 +190,18 @@ impl Pad {
         self.reveal.set(Some((selection.start, selection.end)));
     }
 
+    /// Copy the editor buffer into the at-rest [`TextView`].
+    ///
+    /// The rendered view reads the same in-memory buffer the editor holds, so
+    /// an unsaved edit shows at rest. It is refreshed on the focus swap rather
+    /// than on every keystroke, which keeps the extra Markdown parse off the
+    /// typing path; nothing writes to disk here.
+    fn refresh_at_rest(&mut self, cx: &mut Context<Self>) {
+        let body = self.editor.read(cx).value().to_string();
+        self.at_rest
+            .update(cx, |state, cx| state.set_text(&body, cx));
+    }
+
     /// On window activation, pick up outside edits, then take focus back.
     ///
     /// Refresh runs even with an edit pending, so a note changed in another
@@ -178,12 +209,30 @@ impl Pad {
     /// pad either reloads the disk version or keeps its own and writes the
     /// disk version to a conflict copy.
     fn on_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused = true;
         self.pick_up_changes(window, cx);
         // The caret stays where the user left it, so Alt-Tab back or SUPER+N
         // does not jump to the end. A note that was actually reloaded above
         // lands at the end through `load`.
         self.editor
             .update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
+    /// On window deactivation, swap to the rendered view without losing place.
+    ///
+    /// The buffer is copied into the at-rest [`TextView`] (never re-read from
+    /// disk) and any selection on it is cleared, so no caret or selection shows
+    /// while the pad is unfocused. The editor's vertical scroll offset is
+    /// carried to the at-rest container so a long note keeps roughly the same
+    /// top line across the swap; see [`Pad::surface`] for the swap itself.
+    fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.focused = false;
+        self.refresh_at_rest(cx);
+        self.at_rest
+            .update(cx, |state, cx| state.clear_selection(cx));
+        let offset = self.editor.read(cx).scroll_offset();
+        self.at_rest_scroll.set_offset(point(px(0.), offset.y));
         cx.notify();
     }
 
@@ -553,6 +602,148 @@ impl Pad {
     fn tool(label: &'static str, id: &'static str) -> Button {
         Button::new(id).cursor_pointer().px_2().py_1().label(label)
     }
+
+    /// Which editing surface the render should build.
+    ///
+    /// The pad is one source with two faces: the editor while the window holds
+    /// focus, the rendered Markdown while it does not. `focused` is kept by the
+    /// window-activation observer, so a single focus change flips this exactly
+    /// once and no frame draws both or neither.
+    fn surface(&self) -> Surface {
+        if self.focused {
+            Surface::Editor
+        } else {
+            Surface::AtRest
+        }
+    }
+
+    /// A click in the at-rest view: place the editor caret where clicked, focus.
+    ///
+    /// The [`TextView`] keeps a window-level selection, and
+    /// [`TextViewState::selected_source_range`] maps its endpoints back to
+    /// Markdown source offsets. That mapping needs a non-empty rendered
+    /// selection: a click-drag or a multi-click yields one, a plain collapsed
+    /// click does not (`node.rs` returns `Unselected` when `start >= end`), which
+    /// the scout flagged as unverified. The pointer dispatch updates the
+    /// selection, so the read is deferred to the end of the current effect
+    /// cycle. When it yields nothing, the caret lands at the start of the
+    /// top-level block nearest the click ([`Pad::block_start_near`]); the PR
+    /// body records that as the honest limit.
+    fn on_at_rest_click(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.defer_in(window, move |this, window, cx| {
+            let caret = match this.at_rest.read(cx).selected_source_range() {
+                Some(range) => Some(range.start),
+                None => this.block_start_near(position, cx),
+            };
+            this.at_rest
+                .update(cx, |state, cx| state.clear_selection(cx));
+            this.editor.update(cx, |editor, cx| {
+                if let Some(caret) = caret {
+                    editor.set_selected_range(caret..caret, cx);
+                }
+                editor.focus(window, cx);
+            });
+            cx.notify();
+        });
+    }
+
+    /// The source offset at the start of the block nearest a click, best effort.
+    ///
+    /// Used only when the rendered view cannot map the click itself. The click's
+    /// share of the rendered content height is applied to the note's source
+    /// lines, and the offset is snapped to the surrounding top-level block. It
+    /// follows headings poorly (a heading is taller than a body line), so it is
+    /// a placement aid, not an exact hit test.
+    fn block_start_near(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
+        let content = self.at_rest.read(cx).bounds();
+        let body = self.editor.read(cx).value();
+        let lines = body.split('\n').count().max(1);
+        let local_y = (position.y - content.origin.y).max(px(0.));
+        let share = if content.size.height > px(0.) {
+            (local_y.as_f32() / content.size.height.as_f32()).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let line = ((share * lines.saturating_sub(1) as f32).round() as usize).min(lines - 1);
+        let offset = offset_of_line(&body, line).min(body.len());
+        let blocks = markdown::blocks(&body);
+        blocks
+            .iter()
+            .find(|block| block.start <= offset && offset < block.end)
+            .or_else(|| blocks.last())
+            .map(|block| block.start)
+    }
+
+    /// The unfocused rendering of the note, reading the in-memory buffer.
+    fn at_rest_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("at-rest")
+            .test_support()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.at_rest_scroll)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_at_rest_click(event.position, window, cx)
+                }),
+            )
+            .child(
+                TextView::new(&self.at_rest)
+                    .selectable(true)
+                    .style(at_rest_style())
+                    .font_family(cx.theme().font_family.clone())
+                    .text_size(px(AT_REST_BODY_PX)),
+            )
+    }
+}
+
+/// Body text size shared by both surfaces, in pixels.
+const AT_REST_BODY_PX: f32 = 16.;
+/// Rendered heading sizes for H1..H6, kept near the body so a heading line
+/// reflows as little as possible when the editor takes focus.
+const AT_REST_HEADING_PX: [f32; 6] = [22., 19., 17.5, 16.5, 16., 16.];
+
+/// The editing surface the pad paints; see [`Pad::surface`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Surface {
+    Editor,
+    AtRest,
+}
+
+/// The at-rest Markdown style: the pad's ink on its paper, with a heading scale
+/// kept close to the 16 px body.
+///
+/// The editor cannot size a heading (its `HighlightStyle` has no font-size
+/// field), so it draws every heading at body size. Sizing rendered headings a
+/// few pixels above the body still shows the note's structure while keeping the
+/// reflow on focus small, which the PR body documents as a visible difference.
+fn at_rest_style() -> TextViewStyle {
+    TextViewStyle::default()
+        .with_foreground(theme::ink())
+        .with_muted_foreground(theme::muted_ink())
+        .with_selection(theme::selection())
+        .with_border(theme::rule())
+        .with_code_background(theme::rule())
+        .with_heading(|level| {
+            let size = AT_REST_HEADING_PX
+                .get((level as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or(AT_REST_BODY_PX);
+            let weight = match level {
+                1 => FontWeight::BOLD,
+                2..=5 => FontWeight::SEMIBOLD,
+                _ => FontWeight::MEDIUM,
+            };
+            StyleRefinement::default()
+                .text_size(px(size))
+                .font_weight(weight)
+        })
 }
 
 /// Rewrite every line in `region` with `transform`, keeping the caret's line and
@@ -1206,16 +1397,27 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &Heading, window, cx| this.toggle_heading(window, cx)))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
             .child(toolbar)
-            .child(
-                div().flex_1().min_h_0().p_4().child(
-                    Editor::new(&self.editor)
-                        .appearance(false)
-                        .font_family(cx.theme().font_family.clone())
-                        .text_size(px(16.))
-                        .h(relative(1.))
-                        .aria_label("Note"),
-                ),
-            )
+            .child(match self.surface() {
+                Surface::Editor => div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .child(
+                        Editor::new(&self.editor)
+                            .appearance(false)
+                            .font_family(cx.theme().font_family.clone())
+                            .text_size(px(16.))
+                            .h(relative(1.))
+                            .aria_label("Note"),
+                    )
+                    .into_any_element(),
+                Surface::AtRest => div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .child(self.at_rest_view(cx))
+                    .into_any_element(),
+            })
             .child(
                 h_flex()
                     .flex_none()
@@ -1228,6 +1430,20 @@ impl Render for Pad {
                     .child(status),
             )
     }
+}
+
+/// The byte offset where source line `line` (0-based) begins.
+///
+/// Counts the lines before it, so an out-of-range line clamps to the text end.
+fn offset_of_line(text: &str, line: usize) -> usize {
+    let mut offset = 0;
+    for (ix, part) in text.split('\n').enumerate() {
+        if ix == line {
+            return offset;
+        }
+        offset += part.len() + 1;
+    }
+    text.len()
 }
 
 /// Cursor position at the end of `text`.
@@ -1260,11 +1476,11 @@ mod tests {
     };
 
     use super::{
-        BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC,
-        Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState, Strikethrough, UNDERLINE, Underline,
-        bind_keys, clamp_range, conflict_name, cycle_task_line, highlight_runs,
-        highlight_runs_reference, indent_line, line_region, markdown, outdent_line, remap_offset,
-        toggle_heading_line, toggle_line, unwrap,
+        AT_REST_BODY_PX, AT_REST_HEADING_PX, BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX,
+        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState,
+        Strikethrough, Surface, UNDERLINE, Underline, bind_keys, clamp_range, conflict_name,
+        cycle_task_line, highlight_runs, highlight_runs_reference, indent_line, line_region,
+        markdown, outdent_line, remap_offset, toggle_heading_line, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -1366,6 +1582,41 @@ mod tests {
         visual.deactivate_window();
         visual.update(|window, _| window.activate_window());
         visual.run_until_parked();
+    }
+
+    /// Bring the window to the foreground and settle the activation observer.
+    ///
+    /// The harness starts a window inactive, so this must run before [`blur`]:
+    /// a window that was never active has no deactivation to deliver.
+    fn focus(window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        cx.run_until_parked();
+    }
+
+    /// Send the window to the background, as clicking another window would.
+    fn blur(window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.deactivate_window();
+        visual.run_until_parked();
+        cx.run_until_parked();
+    }
+
+    /// Draw one frame, so element hitboxes and stored bounds are current.
+    fn draw(window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// The rendered (marker-free) text of the at-rest view.
+    fn at_rest_text(pad: &Entity<Pad>, cx: &mut TestAppContext) -> String {
+        pad.read_with(cx, |pad, cx| {
+            pad.at_rest.read(cx).rendered_text().as_str().to_string()
+        })
     }
 
     /// Run the activation reconcile path directly, without a window switch.
@@ -2650,5 +2901,245 @@ mod tests {
             "20261003-192651.conflict.md"
         );
         assert_eq!(conflict_name("new.md"), "new.conflict.md");
+    }
+
+    #[gpui_kit::test]
+    fn unfocusing_swaps_the_editor_for_the_rendered_markdown(cx: &mut TestAppContext) {
+        let dir = dir("t-at-rest-swap");
+        write_note(
+            &dir,
+            "new.md",
+            "# Title\nbuy **milk** today\n\n- apple\n- [x] done\n",
+            2_000,
+        );
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.surface()),
+            Surface::Editor,
+            "the pad opens into the editor"
+        );
+
+        focus(window, cx);
+        assert_eq!(pad.read_with(cx, |pad, _| pad.surface()), Surface::Editor);
+
+        // One focus change swaps the surface once.
+        blur(window, cx);
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.surface()),
+            Surface::AtRest,
+            "losing focus shows the rendered view"
+        );
+        let rendered = at_rest_text(&pad, cx);
+        assert!(
+            rendered.contains("Title") && rendered.contains("milk"),
+            "the body is rendered at rest: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("apple") && rendered.contains("done"),
+            "list and task text render at rest: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('#')
+                && !rendered.contains('*')
+                && !rendered.contains("[x]")
+                && !rendered.contains("- "),
+            "source markers are gone at rest: {rendered:?}"
+        );
+
+        // And back again.
+        focus(window, cx);
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.surface()),
+            Surface::Editor,
+            "regaining focus shows the editor"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_at_rest_view_renders_the_unsaved_buffer_and_writes_nothing(cx: &mut TestAppContext) {
+        let dir = dir("t-at-rest-buffer");
+        write_note(&dir, "new.md", "old body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        let path = dir.join("new.md");
+
+        // An edit that is still only in the buffer: its 300 ms save has not run.
+        type_text(window, "fresh ", cx);
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(on_disk, "old body\n", "the edit has not reached the file");
+
+        // Show the at-rest view without an editor blur, which would autosave.
+        pad.update(cx, |pad, cx| pad.on_deactivate(cx));
+        let rendered = at_rest_text(&pad, cx);
+        assert!(
+            rendered.contains("fresh"),
+            "the unsaved edit is visible at rest: {rendered:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "old body\n",
+            "rendering the at-rest view writes nothing to disk"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn losing_focus_clears_the_rendered_selection(cx: &mut TestAppContext) {
+        let dir = dir("t-at-rest-selection");
+        write_note(&dir, "new.md", "# Title\nbuy milk today\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // Plant a selection on the rendered view, the way a drag would.
+        pad.update(cx, |pad, cx| {
+            pad.at_rest.update(cx, |state, cx| state.select_all(cx));
+        });
+        assert!(
+            pad.read_with(cx, |pad, cx| pad
+                .at_rest
+                .read(cx)
+                .selected_source_range()
+                .is_some()),
+            "a selection is present before the swap"
+        );
+
+        focus(window, cx);
+        blur(window, cx);
+        assert!(
+            pad.read_with(cx, |pad, cx| pad
+                .at_rest
+                .read(cx)
+                .selected_source_range()
+                .is_none()),
+            "the at-rest view shows no selection while unfocused"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_in_the_at_rest_view_places_the_editor_caret(cx: &mut TestAppContext) {
+        let body = "# Title\nbuy milk today\nsecond line here\n";
+        let dir = dir("t-at-rest-click");
+        write_note(&dir, "new.md", body, 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        focus(window, cx);
+        blur(window, cx);
+        draw(window, cx);
+
+        // A drag maps exactly through `selected_source_range`.
+        let bounds = cx
+            .update_window(window.into(), |_, window, _| {
+                window.find("at-rest").bounds()
+            })
+            .unwrap();
+        let from = gpui_kit::point(bounds.left() + px(8.), bounds.top() + px(8.));
+        let to = gpui_kit::point(bounds.left() + px(70.), bounds.top() + px(8.));
+        cx.update_window(window.into(), |_, window, cx| window.drag(from, to, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let dragged = selected(&pad, cx);
+        assert!(
+            dragged.start > 0,
+            "a drag maps into the source, not the block fallback: {dragged:?}"
+        );
+
+        // A plain collapsed click cannot be mapped, so the caret lands on the
+        // start of the nearest top-level block.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click_at("at-rest", gpui_kit::point(px(10.), px(8.)), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let clicked = selected(&pad, cx);
+        assert_eq!(
+            clicked.start, clicked.end,
+            "a click leaves a collapsed caret"
+        );
+        assert!(
+            markdown::blocks(body)
+                .iter()
+                .any(|block| block.start == clicked.start),
+            "the fallback caret lands on a block start, got {}",
+            clicked.start
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn blurring_carries_the_editors_scroll_to_the_at_rest_view(cx: &mut TestAppContext) {
+        let body: String = (1..=60)
+            .map(|i| format!("paragraph {i} of the note\n\n"))
+            .collect();
+        let dir = dir("t-at-rest-scroll");
+        write_note(&dir, "new.md", &body, 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // Put the caret deep in the note: the editor scrolls to keep it in view.
+        let late = body.find("paragraph 55").unwrap();
+        select(&pad, late..late, cx);
+        draw(window, cx);
+        let scrolled = pad.read_with(cx, |pad, cx| pad.editor.read(cx).scroll_offset().y);
+        assert!(
+            scrolled < px(0.),
+            "the editor is scrolled down (negative offset), got {scrolled:?}"
+        );
+
+        focus(window, cx);
+        blur(window, cx);
+        draw(window, cx);
+        // The two surfaces lay out to different heights (headings, block gaps),
+        // so the carried offset is the editor's, clamped to the rendered range.
+        let max = pad.read_with(cx, |pad, _| pad.at_rest_scroll.max_offset().y);
+        let carried = pad.read_with(cx, |pad, _| pad.at_rest_scroll.offset().y);
+        assert!(
+            carried < px(0.),
+            "the at-rest view keeps the note's place, not the top"
+        );
+        assert_eq!(
+            carried,
+            scrolled.max(-max),
+            "the at-rest view opens at the editor's scroll, clamped to its own range"
+        );
+
+        // The editor keeps its own offset for the swap back.
+        focus(window, cx);
+        assert_eq!(
+            pad.read_with(cx, |pad, cx| pad.editor.read(cx).scroll_offset().y),
+            scrolled,
+            "regaining focus does not jump the editor's scroll"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn the_rendered_heading_scale_is_modest() {
+        assert!(
+            AT_REST_HEADING_PX[0] > AT_REST_BODY_PX,
+            "H1 must read as bigger than body text"
+        );
+        assert!(
+            AT_REST_HEADING_PX
+                .iter()
+                .all(|size| *size >= AT_REST_BODY_PX),
+            "no heading may render smaller than body text"
+        );
+        assert!(
+            AT_REST_HEADING_PX.windows(2).all(|pair| pair[0] >= pair[1]),
+            "the scale must not grow with the heading level"
+        );
+        assert!(
+            AT_REST_HEADING_PX[0] <= AT_REST_BODY_PX + 8.,
+            "the largest jump on the swap stays small"
+        );
     }
 }

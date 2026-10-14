@@ -6,7 +6,9 @@ Escape hides the pad; the process keeps running, so the next press is instant.
 The pad is a sheet of pale yellow paper with dark ink on it. It is one surface:
 the note itself. While you type, its basic Markdown renders inline, so
 `**bold**` and `_italic_` show as formatted text in the same place you edit,
-with the markers faded. A slim bar along the top applies the formats.
+with the markers faded. A slim bar along the top applies the formats. When the
+pad loses focus it shows the note as formatted Markdown, with the markers gone
+and headings, lists, and checkboxes drawn; taking focus brings the editor back.
 
 Markers show only on the block your caret is in: one heading, one paragraph, or
 one list item, its wrapped lines included. Move the caret and the `**`, `_`,
@@ -16,9 +18,10 @@ each of them. List and task markers (`- `, `1. `, `- [ ] `, `- [x] `) stay faded
 but visible on every line, so an indent never loses its bullet.
 
 The editor cannot collapse or resize a marker it draws transparent, so a hidden
-marker still takes its width: `buy **milk** today` reads as `buy   milk   today`
-with the gaps where the markers are. The note file is never rewritten; only the
-inline view differs. The gaps close when the at-rest rendering lands.
+marker still takes its width while the pad is focused: `buy **milk** today`
+reads as `buy   milk   today` with the gaps where the markers are. The at-rest
+view has no such gaps, because the markers are parsed away rather than faded.
+The note file is never rewritten by either view; only the drawing differs.
 
 Inline formats: `**bold**`, `_italic_` (or `*italic*`), `==highlight==`,
 `<u>underline</u>`, `~~strikethrough~~`, `` `code` ``, `# heading`, and `- `,
@@ -192,7 +195,7 @@ Cargo.toml
 src/main.rs        lock, notes dir, migration, window options
 src/paths.rs       notes/lock paths and the one-time tack -> sticky-pad move
 src/store.rs       notes: list, create, save (atomic), trash, refresh, prune_empty
-src/pad.rs         pad view: editor, format bar, inline runs, autosave, hide
+src/pad.rs         pad view: editor, at-rest render, format bar, autosave, hide
 src/markdown.rs    the Markdown subset the pad draws inline, as byte ranges
 src/theme.rs       the yellow paper palette
 src/gpu.rs         keep glvnd off the unused EGL vendor stack (Vulkan-first)
@@ -262,10 +265,12 @@ Markdown round-trip. The path tests cover every notes-directory source and the
 one-time `tack` migration. The markdown tests cover each supported format,
 unmatched markers, nesting, multi-byte text, code spans, the word-boundary rules
 for `_` and `*`, indented bullets, task markers, and the next-marker a list
-continues with. The pad tests cover the inline style runs, the caret-block
-reveal (inline delimiters hidden off the caret's block, list markers kept
-visible, a selection revealing every block it touches, and focus alone never
-revealing the whole note), the keyboard loop,
+continues with. The pad tests cover the inline style runs, the at-rest render
+(the surface swapping on focus, reading the unsaved buffer without writing,
+click-to-caret with a block fallback, and carrying the editor's scroll), the
+caret-block reveal (inline delimiters hidden off the caret's block, list markers
+kept visible, a selection revealing every block it touches, and focus alone
+never revealing the whole note), the keyboard loop,
 each format key, each format-bar control, Enter continuing and ending a list,
 `Ctrl+Enter` cycling a checklist, `Tab` and `Shift+Tab` on a list line, the caret
 staying put when the window regains focus, picking up outside edits on
