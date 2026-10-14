@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
-    Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputEvent,
-    InputHighlighter, InputHighlighterFactory, Position, Rope,
+    Editor, EditorState, Enter, FoldRange, HighlightStyleResolver, IndentInline, InputEdit,
+    InputEvent, InputHighlighter, InputHighlighterFactory, OutdentInline, Position, Rope,
 };
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::*;
@@ -129,7 +129,10 @@ impl Pad {
         this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.focus_end(window, cx);
+                    // Only take focus back. The caret stays where the user left
+                    // it, so Alt-Tab back or SUPER+N does not jump to the end.
+                    this.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
                 }
             }));
         this
@@ -208,14 +211,6 @@ impl Pad {
             editor.set_cursor_position(position, window, cx);
         });
         cx.notify();
-    }
-
-    fn focus_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let position = end_position(&self.editor.read(cx).value());
-        self.editor.update(cx, |editor, cx| {
-            editor.focus(window, cx);
-            editor.set_cursor_position(position, window, cx);
-        });
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -309,27 +304,7 @@ impl Pad {
 
     /// Add or remove a line marker on every line the selection touches.
     fn toggle_lines(&mut self, prefix: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.editor.clone();
-        editor.update(cx, |editor, cx| {
-            let text = editor.value().to_string();
-            let caret = clamp_range(&text, editor.selected_range());
-            let region = line_region(&text, caret.clone());
-            let replacement: String = text[region.clone()]
-                .split('\n')
-                .map(|line| toggle_line(line, prefix))
-                .collect::<Vec<_>>()
-                .join("\n");
-            // The rewritten text is the untouched head, the replacement, and the
-            // untouched tail, so its length is known before the edit lands.
-            let new_len = region.start + replacement.len() + text.len() - region.end;
-            let start = remap_offset(&text, region.clone(), caret.start, new_len, prefix);
-            let end = remap_offset(&text, region.clone(), caret.end, new_len, prefix);
-
-            editor.set_selected_range(region, cx);
-            editor.replace(SharedString::from(replacement), window, cx);
-            editor.set_selected_range(start..end, cx);
-        });
-        self.save_now(cx);
+        self.rewrite_lines(window, cx, move |line| toggle_line(line, prefix));
     }
 
     fn toggle_bullet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -340,16 +315,163 @@ impl Pad {
         self.toggle_lines(HEADING_PREFIX, window, cx);
     }
 
+    /// Cycle every line the selection touches through plain, `- [ ] `, `- [x] `.
+    fn cycle_checklist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rewrite_lines(window, cx, cycle_task_line);
+    }
+
+    /// Indent or outdent every selected line by two spaces.
+    ///
+    /// Only acts when the caret line is a list item, so a plain paragraph keeps
+    /// the editor's own Tab behavior. Returns whether a list line was rewritten.
+    fn indent_list(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let editor = self.editor.clone();
+        let changed = editor.update(cx, |editor, cx| {
+            let text = editor.value().to_string();
+            let caret = clamp_range(&text, editor.selected_range());
+            let region = line_region(&text, caret.clone());
+            let first = text[region.clone()].split('\n').next().unwrap_or_default();
+            if markdown::list_prefix(first).is_none() {
+                return false;
+            }
+            let transform = move |line: &str| {
+                if outdent {
+                    outdent_line(line)
+                } else {
+                    indent_line(line)
+                }
+            };
+            rewrite_region(editor, &text, caret, region, &transform, window, cx);
+            true
+        });
+        if changed {
+            self.save_now(cx);
+        }
+        changed
+    }
+
+    /// Enter continues a list; Ctrl+Enter cycles checklists.
+    fn on_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if action.secondary {
+            self.cycle_checklist(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if action.shift {
+            return;
+        }
+        let editor = self.editor.clone();
+        let handled = editor.update(cx, |editor, cx| {
+            let text = editor.value().to_string();
+            let selection = clamp_range(&text, editor.selected_range());
+            if !selection.is_empty() {
+                return false;
+            }
+            continue_list(editor, &text, selection.start, window, cx)
+        });
+        if handled {
+            self.save_now(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_indent(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.indent_list(outdent, window, cx)
+    }
+
+    /// Rewrite every line in the selection with `transform`, keeping the caret.
+    fn rewrite_lines(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transform: impl Fn(&str) -> String,
+    ) {
+        let editor = self.editor.clone();
+        editor.update(cx, |editor, cx| {
+            let text = editor.value().to_string();
+            let caret = clamp_range(&text, editor.selected_range());
+            let region = line_region(&text, caret.clone());
+            rewrite_region(editor, &text, caret, region, &transform, window, cx);
+        });
+        self.save_now(cx);
+    }
+
     /// One labeled toolbar control. The caller attaches its click handler.
     fn tool(label: &'static str, id: &'static str) -> Button {
         Button::new(id).cursor_pointer().px_2().py_1().label(label)
     }
 }
 
-/// Where `at` lands once every line in `region` has been through
-/// [`toggle_line`].
+/// Rewrite every line in `region` with `transform`, keeping the caret's line and
+/// column, and leave the new selection on the editor.
+fn rewrite_region(
+    editor: &mut EditorState,
+    text: &str,
+    caret: Range<usize>,
+    region: Range<usize>,
+    transform: &impl Fn(&str) -> String,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    let replacement: String = text[region.clone()]
+        .split('\n')
+        .map(transform)
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The rewritten text is the untouched head, the replacement, and the
+    // untouched tail, so its length is known before the edit lands.
+    let new_len = region.start + replacement.len() + text.len() - region.end;
+    let (start, end) = if caret.start <= caret.end {
+        (caret.start, caret.end)
+    } else {
+        (caret.end, caret.start)
+    };
+    let start = remap_offset(text, region.clone(), start, new_len, transform);
+    let end = remap_offset(text, region.clone(), end, new_len, transform);
+
+    editor.set_selected_range(region, cx);
+    editor.replace(SharedString::from(replacement), window, cx);
+    editor.set_selected_range(start..end, cx);
+}
+
+/// Continue a list from the caret's line, or end it on an empty marker.
 ///
-/// The line holds, and so does the column inside that line's text: a marker
+/// Returns whether the Enter was handled. An unhandled Enter falls through to
+/// the editor's plain newline.
+fn continue_list(
+    editor: &mut EditorState,
+    text: &str,
+    caret: usize,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> bool {
+    let caret = caret.min(text.len());
+    let line_start = text[..caret].rfind('\n').map_or(0, |ix| ix + 1);
+    let line_end = text[caret..].find('\n').map_or(text.len(), |ix| caret + ix);
+    let line = &text[line_start..line_end];
+    let Some((indent, marker, next_marker)) = markdown::list_prefix(line) else {
+        return false;
+    };
+    let content = &line[indent.len() + marker.len()..];
+    if content.is_empty() {
+        // The line holds only a marker: drop it and leave the list.
+        editor.set_selected_range(line_start..line_end, cx);
+        editor.replace(SharedString::from(""), window, cx);
+        editor.set_selected_range(line_start..line_start, cx);
+    } else {
+        editor.set_selected_range(caret..caret, cx);
+        editor.replace(
+            SharedString::from(format!("\n{indent}{next_marker}")),
+            window,
+            cx,
+        );
+    }
+    true
+}
+
+/// Where `at` lands once every line in `region` has been through `transform`.
+///
+/// The line holds, and so does the column inside that line's text: a prefix
 /// added at the front of a line pushes the text along with it and one taken off
 /// pulls it back, so a caret that pointed at a word still points at that word.
 fn remap_offset(
@@ -357,15 +479,12 @@ fn remap_offset(
     region: Range<usize>,
     at: usize,
     new_len: usize,
-    prefix: &str,
+    transform: &impl Fn(&str) -> String,
 ) -> usize {
     let line_start = text[..at].rfind('\n').map_or(region.start, |ix| ix + 1);
     let column = at - line_start;
     let before = &text[region.start..line_start];
-    let above: Vec<String> = before
-        .split('\n')
-        .map(|line| toggle_line(line, prefix))
-        .collect();
+    let above: Vec<String> = before.split('\n').map(transform).collect();
     // `before` stops at a line start, so its last piece is the empty string in
     // front of this line. The lines above it keep their newlines.
     let prefix_len = match above.len() {
@@ -373,7 +492,7 @@ fn remap_offset(
         n => above[..n - 1].join("\n").len() + 1,
     };
     let content = text[line_start..].split('\n').next().unwrap_or_default();
-    let delta = toggle_line(content, prefix).len() as isize - content.len() as isize;
+    let delta = transform(content).len() as isize - content.len() as isize;
     let column = (column as isize + delta).max(0) as usize;
     (region.start + prefix_len + column).min(new_len)
 }
@@ -395,6 +514,43 @@ fn toggle_line(line: &str, prefix: &str) -> String {
     } else {
         format!("{prefix}{line}")
     }
+}
+
+/// Move one line through plain, `- [ ] `, and `- [x] `.
+fn cycle_task_line(line: &str) -> String {
+    let Some((indent, marker, _)) = markdown::list_prefix(line) else {
+        return format!("- [ ] {line}");
+    };
+    let content = &line[indent.len() + marker.len()..];
+    if is_checked_marker(&marker) {
+        format!("{indent}{content}")
+    } else if is_unchecked_marker(&marker) {
+        let checked = marker.replacen("[ ]", "[x]", 1);
+        format!("{indent}{checked}{content}")
+    } else {
+        format!("{indent}- [ ] {content}")
+    }
+}
+
+fn is_unchecked_marker(marker: &str) -> bool {
+    marker.ends_with("[ ] ")
+}
+
+fn is_checked_marker(marker: &str) -> bool {
+    marker.ends_with("[x] ") || marker.ends_with("[X] ")
+}
+
+/// Add one indent level (two spaces) to the front of a line.
+fn indent_line(line: &str) -> String {
+    format!("  {line}")
+}
+
+/// Remove one indent level, up to two leading spaces, from a line.
+fn outdent_line(line: &str) -> String {
+    line.strip_prefix("  ")
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line)
+        .to_string()
 }
 
 /// `range` brought inside `text` and onto character boundaries.
@@ -531,6 +687,14 @@ fn apply_mark(style: &mut HighlightStyle, mark: Mark) {
             });
         }
         Mark::Highlight => style.background_color = Some(theme::highlight()),
+        Mark::Code => style.background_color = Some(theme::rule()),
+        Mark::Done => {
+            style.strikethrough = Some(StrikethroughStyle {
+                thickness: px(1.),
+                ..Default::default()
+            });
+            style.color = Some(theme::muted_ink());
+        }
         Mark::Strikethrough => {
             style.strikethrough = Some(StrikethroughStyle {
                 thickness: px(1.),
@@ -594,6 +758,10 @@ impl Render for Pad {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_bullet(window, cx))),
             )
             .child(
+                Self::tool("\u{2611}", "format-checklist")
+                    .on_click(cx.listener(|this, _, window, cx| this.cycle_checklist(window, cx))),
+            )
+            .child(
                 Self::tool("H", "format-heading")
                     .font_bold()
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_heading(window, cx))),
@@ -603,6 +771,19 @@ impl Render for Pad {
             .size_full()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            .capture_action(
+                cx.listener(|this, action: &Enter, window, cx| this.on_enter(action, window, cx)),
+            )
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.on_indent(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                if this.on_indent(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .bg(theme::paper())
             .text_color(theme::ink())
             .on_action(cx.listener(|this, _: &Hide, window, cx| this.hide_pad(window, cx)))
@@ -680,15 +861,15 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Entity, FontWeight, TestAppContext, WindowBounds, WindowHandle,
-        WindowOptions, base::Root, px, size,
+        AppContext as _, Entity, FontWeight, TestAppContext, VisualTestContext, WindowBounds,
+        WindowHandle, WindowOptions, base::Root, px, size,
     };
 
     use super::{
         BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC,
         Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState, Strikethrough, UNDERLINE, Underline,
-        bind_keys, clamp_range, highlight_runs, line_region, markdown, remap_offset, toggle_line,
-        unwrap,
+        bind_keys, clamp_range, cycle_task_line, highlight_runs, indent_line, line_region,
+        markdown, outdent_line, remap_offset, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -1156,6 +1337,301 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn enter_continues_a_bullet_list(cx: &mut TestAppContext) {
+        let dir = dir("t-enter1");
+        write_note(&dir, "new.md", "- milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "enter", cx);
+
+        assert_eq!(value(&pad, cx), "- milk\n- ");
+        assert_eq!(selected(&pad, cx), 9..9, "the caret lands after the marker");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "- milk\n- "
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_continues_a_numbered_list(cx: &mut TestAppContext) {
+        let dir = dir("t-enter2");
+        write_note(&dir, "new.md", "3. x", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "enter", cx);
+
+        assert_eq!(value(&pad, cx), "3. x\n4. ");
+        assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "3. x\n4. ");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_continues_a_task_as_unchecked(cx: &mut TestAppContext) {
+        let dir = dir("t-enter3");
+        write_note(&dir, "new.md", "- [x] done", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "enter", cx);
+
+        assert_eq!(value(&pad, cx), "- [x] done\n- [ ] ");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_an_empty_bullet_ends_the_list(cx: &mut TestAppContext) {
+        let dir = dir("t-enter4");
+        write_note(&dir, "new.md", "- milk\n- ", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "enter", cx);
+
+        assert_eq!(value(&pad, cx), "- milk\n");
+        assert_eq!(selected(&pad, cx), 7..7, "the caret sits on the blank line");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shift_enter_inserts_a_plain_newline(cx: &mut TestAppContext) {
+        let dir = dir("t-enter5");
+        write_note(&dir, "new.md", "- milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "shift-enter", cx);
+
+        assert_eq!(value(&pad, cx), "- milk\n", "Shift+Enter adds no marker");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_plain_line_inserts_a_newline(cx: &mut TestAppContext) {
+        let dir = dir("t-enter7");
+        write_note(&dir, "new.md", "milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "enter", cx);
+
+        assert_eq!(value(&pad, cx), "milk\n", "a non-list line is left alone");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_with_a_selection_is_left_to_the_editor(cx: &mut TestAppContext) {
+        let dir = dir("t-enter6");
+        write_note(&dir, "new.md", "- milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 2..6, cx);
+        press(window, "enter", cx);
+
+        assert_eq!(
+            value(&pad, cx),
+            "- \n",
+            "a non-empty selection gets the editor's plain newline"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_cycles_a_line_through_checklist_states(cx: &mut TestAppContext) {
+        let dir = dir("t-check1");
+        write_note(&dir, "new.md", "buy milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-enter", cx);
+        assert_eq!(value(&pad, cx), "- [ ] buy milk");
+
+        press(window, "ctrl-enter", cx);
+        assert_eq!(value(&pad, cx), "- [x] buy milk");
+
+        press(window, "ctrl-enter", cx);
+        assert_eq!(value(&pad, cx), "buy milk");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "buy milk",
+            "the cycle saves at once"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_cycles_every_selected_line(cx: &mut TestAppContext) {
+        let dir = dir("t-check2");
+        write_note(&dir, "new.md", "milk\neggs", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 0..9, cx);
+        press(window, "ctrl-enter", cx);
+
+        assert_eq!(value(&pad, cx), "- [ ] milk\n- [ ] eggs");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_checklist_toolbar_button_cycles_a_line(cx: &mut TestAppContext) {
+        let dir = dir("t-check3");
+        write_note(&dir, "new.md", "milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        click(window, "format-checklist", cx);
+
+        assert_eq!(value(&pad, cx), "- [ ] milk");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "- [ ] milk"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_checked_task_body_is_struck_through_and_muted(cx: &mut TestAppContext) {
+        let dir = dir("t-check4");
+        let body = "- [x] done";
+        write_note(&dir, "new.md", body, 2_000);
+        let (_window, _pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        let parsed = markdown::parse(body);
+        let runs = highlight_runs(body, &parsed, &(0..body.len()));
+        let body_run = runs
+            .iter()
+            .find(|(range, _)| range == &(6..10))
+            .expect("the task body run is present");
+        assert!(body_run.1.strikethrough.is_some());
+        assert_eq!(body_run.1.color, Some(theme::muted_ink()));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_code_span_renders_with_a_tint(cx: &mut TestAppContext) {
+        let dir = dir("t-code");
+        let body = "`code`";
+        write_note(&dir, "new.md", body, 2_000);
+        let (_window, _pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        let parsed = markdown::parse(body);
+        let runs = highlight_runs(body, &parsed, &(0..body.len()));
+        let code_run = runs
+            .iter()
+            .find(|(range, _)| range == &(1..5))
+            .expect("the code run is present");
+        assert_eq!(code_run.1.background_color, Some(theme::rule()));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tab_indents_a_list_line(cx: &mut TestAppContext) {
+        let dir = dir("t-tab1");
+        write_note(&dir, "new.md", "- milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "tab", cx);
+
+        assert_eq!(value(&pad, cx), "  - milk");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "  - milk",
+            "Tab saves the indented line at once"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shift_tab_outdents_a_list_line(cx: &mut TestAppContext) {
+        let dir = dir("t-tab2");
+        write_note(&dir, "new.md", "    - milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "shift-tab", cx);
+
+        assert_eq!(value(&pad, cx), "  - milk");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tab_is_left_to_the_editor_on_a_plain_line(cx: &mut TestAppContext) {
+        let dir = dir("t-tab3");
+        write_note(&dir, "new.md", "milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 2..2, cx);
+        press(window, "tab", cx);
+
+        assert_eq!(
+            value(&pad, cx),
+            "mi  lk",
+            "a plain line gets the editor's caret indent, not the list indent"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_caret_stays_put_when_the_window_reactivates(cx: &mut TestAppContext) {
+        let dir = dir("t-refocus");
+        write_note(&dir, "new.md", "one\ntwo\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 2..2, cx);
+        assert_eq!(selected(&pad, cx), 2..2);
+
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.deactivate_window();
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+
+        assert_eq!(
+            selected(&pad, cx),
+            2..2,
+            "reactivation must not jump the caret to the end"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cycle_task_line_moves_through_the_three_states() {
+        assert_eq!(cycle_task_line("milk"), "- [ ] milk");
+        assert_eq!(cycle_task_line("- milk"), "- [ ] milk");
+        assert_eq!(cycle_task_line("- [ ] milk"), "- [x] milk");
+        assert_eq!(cycle_task_line("- [x] milk"), "milk");
+        assert_eq!(cycle_task_line("  - [x] milk"), "  milk");
+        assert_eq!(indent_line("- milk"), "  - milk");
+        assert_eq!(outdent_line("  - milk"), "- milk");
+        assert_eq!(outdent_line(" - milk"), "- milk");
+        assert_eq!(outdent_line("- milk"), "- milk");
+    }
+
+    #[gpui_kit::test]
     fn a_markdown_note_opens_into_the_editor_unchanged(cx: &mut TestAppContext) {
         let dir = dir("t17");
         let body = "- **milk**\n==now== <u>here</u>\n";
@@ -1276,39 +1752,32 @@ mod tests {
 
     #[test]
     fn a_caret_keeps_its_line_and_column_through_a_bullet_toggle() {
+        let bullet = |line: &str| toggle_line(line, BULLET_PREFIX);
         // "milk" -> "- milk": the run that was 0..4 now sits at 2..6.
         let region = 0..4;
-        assert_eq!(remap_offset("milk", region.clone(), 0, 6, BULLET_PREFIX), 2);
-        assert_eq!(remap_offset("milk", region.clone(), 4, 6, BULLET_PREFIX), 6);
-        assert_eq!(remap_offset("milk", region.clone(), 2, 6, BULLET_PREFIX), 4);
+        assert_eq!(remap_offset("milk", region.clone(), 0, 6, &bullet), 2);
+        assert_eq!(remap_offset("milk", region.clone(), 4, 6, &bullet), 6);
+        assert_eq!(remap_offset("milk", region.clone(), 2, 6, &bullet), 4);
         // "- milk" -> "milk": the marker goes, so the run comes back to 0..4.
         let region = 0..6;
-        assert_eq!(
-            remap_offset("- milk", region.clone(), 2, 4, BULLET_PREFIX),
-            0
-        );
-        assert_eq!(
-            remap_offset("- milk", region.clone(), 6, 4, BULLET_PREFIX),
-            4
-        );
+        assert_eq!(remap_offset("- milk", region.clone(), 2, 4, &bullet), 0);
+        assert_eq!(remap_offset("- milk", region.clone(), 6, 4, &bullet), 4);
     }
 
     #[test]
     fn a_caret_on_a_later_line_accounts_for_the_markers_above_it() {
+        let bullet = |line: &str| toggle_line(line, BULLET_PREFIX);
         let text = "milk\neggs";
         let region = 0..9;
         let new_len = "- milk\n- eggs".len();
+        assert_eq!(remap_offset(text, region.clone(), 0, new_len, &bullet), 2);
         assert_eq!(
-            remap_offset(text, region.clone(), 0, new_len, BULLET_PREFIX),
-            2
-        );
-        assert_eq!(
-            remap_offset(text, region.clone(), 5, new_len, BULLET_PREFIX),
+            remap_offset(text, region.clone(), 5, new_len, &bullet),
             9,
             "start of line 2"
         );
         assert_eq!(
-            remap_offset(text, region, 9, new_len, BULLET_PREFIX),
+            remap_offset(text, region, 9, new_len, &bullet),
             new_len,
             "end of the block"
         );

@@ -9,8 +9,11 @@ the note itself. While you type, its basic Markdown renders inline, so
 with the markers faded. A slim bar along the top applies the formats.
 
 Inline formats: `**bold**`, `_italic_` (or `*italic*`), `==highlight==`,
-`<u>underline</u>`, `~~strikethrough~~`, `# heading`, and `- `, `* `, `+ `, or
-`1. ` bullet lists.
+`<u>underline</u>`, `~~strikethrough~~`, `` `code` ``, `# heading`, and `- `,
+`* `, `+ `, or `1. ` bullet lists, including indented sub-bullets. A task item
+`- [ ] ` draws a faded box and `- [x] ` strikes the text through in muted ink.
+`_` and `*` only format at a word boundary, so `my_var_name`, URLs, and
+`2 * 3 * 4` stay literal, and a backtick span keeps its contents literal too.
 
 Notes are plain Markdown files, one per note, in
 `${XDG_DATA_HOME:-$HOME/.local/share}/sticky-pad/notes/`. `STICKY_PAD_DIR`
@@ -36,6 +39,9 @@ Markdown source and only draws it formatted inline.
 | `Ctrl+Shift+X` | strikethrough the selection (`~~text~~`) |
 | `Ctrl+Shift+8` | bullet every selected line (`- text`) |
 | `Ctrl+Shift+1` | heading every selected line (`# text`) |
+| `Ctrl+Enter` | cycle the selection through plain, `- [ ] `, and `- [x] ` |
+| `Tab` | indent every selected list line by two spaces |
+| `Shift+Tab` | outdent every selected list line by two spaces |
 | `Ctrl+Shift+D` | move the current note to `notes/.trash/` |
 | `Ctrl+Q` | save and quit |
 
@@ -44,6 +50,15 @@ and the markers come back off. With nothing selected it inserts the markers and
 leaves the caret between them. Each format key saves at once. The formatting bar
 along the top has a control for each of these and applies the same toggle to the
 current selection.
+
+`Enter` continues a list: press it at the end of `- milk` and the next line
+starts with `- `, at the end of `3. x` and it starts with `4. `, and at the end
+of `- [x] x` and it starts with `- [ ] `. Pressing `Enter` on a bullet with no
+text removes the marker and ends the list. `Shift+Enter` still inserts a plain
+newline. `Tab` and `Shift+Tab` move the whole line when the caret is on a list
+item, and are left to the editor on any other line. The caret stays where you
+left it when the pad regains focus; a note that is loaded or switched still
+opens with the caret at the end.
 
 Move and resize reuse Omarchy's default float bindings (`SUPER + mouse:272` and
 `SUPER + mouse:273` in the stock `tiling.lua`); Sticky Pad adds no keys of its
@@ -161,6 +176,13 @@ Run these after the operator steps and an install:
   once.
 - L14 Upgrading from Tack: the notes that were in `tack/notes` are in
   `sticky-pad/notes`, bodies unchanged.
+- L15 Type `- milk` and press `Enter`. The next line starts with `- `. Press
+  `Enter` again on the empty bullet. The marker goes and the list ends.
+- L16 Put the caret on a list line and press `Ctrl+Enter` twice. The line becomes
+  `- [ ] ` then `- [x] `, the checked text struck through. `Tab` indents the
+  line two spaces and `Shift+Tab` takes it back.
+- L17 Move the caret into the middle of the note, click another window, then
+  bring the pad back. The caret is still where you left it.
 
 ## Test
 
@@ -171,8 +193,12 @@ cargo test
 The store tests cover list, create, atomic save, trash, prune, and a Markdown
 round-trip. The path tests cover every notes-directory source and the one-time
 `tack` migration. The markdown tests cover each supported format, unmatched
-markers, nesting, and multi-byte text. The pad tests cover the inline style
-runs, the keyboard loop, each format key, and each format-bar control.
+markers, nesting, multi-byte text, code spans, the word-boundary rules for `_`
+and `*`, indented bullets, task markers, and the next-marker a list continues
+with. The pad tests cover the inline style runs, the keyboard loop, each format
+key, each format-bar control, Enter continuing and ending a list, `Ctrl+Enter`
+cycling a checklist, `Tab` and `Shift+Tab` on a list line, and the caret staying
+put when the window regains focus.
 `cargo build --release` builds the resident binary.
 
 ## Known gap

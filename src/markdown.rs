@@ -11,13 +11,15 @@
 //!
 //! | Format | Source |
 //! |---|---|
-//! | bullet list | `- `, `* `, `+ `, or `1. ` at the line start |
+//! | bullet list | `- `, `* `, `+ `, or `1. `, after optional leading spaces |
+//! | task list | `- [ ] ` and `- [x] `, the checked body struck through |
 //! | heading | one to six `#` at the line start, then a space |
 //! | bold | `**text**` |
-//! | italic | `*text*` or `_text_` |
+//! | italic | `*text*` or `_text_` at a word boundary |
 //! | highlight | `==text==` |
 //! | strikethrough | `~~text~~` |
 //! | underline | `<u>text</u>` |
+//! | code | `` `text` ``, drawn as a tinted span |
 //!
 //! Every other byte renders as itself. A marker with no partner stays literal,
 //! so the inline view can never hide text the note file holds.
@@ -33,6 +35,10 @@ pub enum Mark {
     Highlight,
     Strikethrough,
     Heading,
+    /// A `` `code span` `` body, drawn with a light tint.
+    Code,
+    /// The body of a checked task `- [x] `, drawn muted and struck through.
+    Done,
 }
 
 /// The markup found in one source string.
@@ -70,6 +76,11 @@ fn parse_line(line: &str, base: usize, parsed: &mut Parsed) {
 
     if let Some(marker_len) = list_marker(text) {
         parsed.markers.push(base..base + marker_len);
+        if checked_task(&text[..marker_len]) {
+            parsed
+                .content
+                .push((base + marker_len..base + text.len(), Mark::Done));
+        }
         parse_inline(&text[marker_len..], base + marker_len, parsed);
         return;
     }
@@ -84,13 +95,53 @@ fn heading_marker(text: &str) -> Option<usize> {
     (hashes > 0 && text[hashes..].starts_with(' ')).then_some(hashes + 1)
 }
 
-/// The bytes a list marker occupies, if the line starts with one.
+/// The bytes a list marker occupies, leading spaces included, if the line
+/// starts with one.
 fn list_marker(text: &str) -> Option<usize> {
-    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
-        return Some(2);
+    list_prefix(text).map(|(indent, marker, _)| indent.len() + marker.len())
+}
+
+/// Split a list item into its leading indent, its marker, and the marker the
+/// next line should start with.
+///
+/// The marker is the whole token the line opens with, such as `- `, `3. `,
+/// `- [ ] `, or `- [x] `. The next marker continues the list: a bullet repeats,
+/// a number counts up, and a checked task becomes unchecked. Leading spaces are
+/// skipped, so an indented bullet is still recognized. Returns `None` when the
+/// line is not a list item.
+pub fn list_prefix(line: &str) -> Option<(String, String, String)> {
+    let indent_len = line.bytes().take_while(|b| *b == b' ').count();
+    let indent = line[..indent_len].to_string();
+    let rest = &line[indent_len..];
+
+    for bullet in ["- ", "* ", "+ "] {
+        let Some(after) = rest.strip_prefix(bullet) else {
+            continue;
+        };
+        if after.starts_with("[ ] ") {
+            let marker = format!("{bullet}[ ] ");
+            return Some((indent, marker.clone(), marker));
+        }
+        if after.starts_with("[x] ") || after.starts_with("[X] ") {
+            let marker = format!("{bullet}{}", &after[..4]);
+            let next = format!("{bullet}[ ] ");
+            return Some((indent, marker, next));
+        }
+        return Some((indent, bullet.to_string(), bullet.to_string()));
     }
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    (digits > 0 && text[digits..].starts_with(". ")).then_some(digits + 2)
+
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && rest[digits..].starts_with(". ") {
+        let marker = rest[..digits + 2].to_string();
+        let number: u64 = rest[..digits].parse().unwrap_or(0);
+        return Some((indent, marker, format!("{}. ", number.saturating_add(1))));
+    }
+    None
+}
+
+/// Whether a list marker carries a checked task box.
+fn checked_task(marker: &str) -> bool {
+    marker.ends_with("[x] ") || marker.ends_with("[X] ")
 }
 
 /// An open inline marker waiting for its partner.
@@ -105,6 +156,10 @@ struct Open {
 /// Walk one line's inline markers with a small stack, so nested runs such as
 /// `**bold _italic_**` close in the right order. An opener with no partner is
 /// left alone: its bytes stay unstyled and literal.
+///
+/// A backtick span is copied out whole, before any delimiter inside it is read,
+/// so `` `my_var_name` `` keeps its underscores. `_` and `*` only format at a
+/// word boundary, so `my_var_name`, URLs, and `2 * 3 * 4` stay literal.
 fn parse_inline(text: &str, base: usize, parsed: &mut Parsed) {
     let mut stack: Vec<Open> = Vec::new();
     let mut i = 0;
@@ -128,10 +183,30 @@ fn parse_inline(text: &str, base: usize, parsed: &mut Parsed) {
             i += 3;
             continue;
         }
-        if let Some((mark, len)) = symmetric(&text[i..]) {
-            if stack.last().is_some_and(|open| open.mark == mark) {
-                close(&mut stack, base + i, len, parsed);
+        if text[i..].starts_with('`') {
+            if let Some(offset) = text[i + 1..].find('`') {
+                let close_at = i + 1 + offset;
+                if close_at > i + 1 {
+                    parsed
+                        .content
+                        .push((base + i + 1..base + close_at, Mark::Code));
+                }
+                parsed.markers.push(base + i..base + i + 1);
+                parsed.markers.push(base + close_at..base + close_at + 1);
+                i = close_at + 1;
             } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((mark, len)) = symmetric(&text[i..]) {
+            let token = &text[i..i + len];
+            let prev = text[..i].chars().next_back();
+            let next = text[i + len..].chars().next();
+            let closes = delimiter_closes(token, prev, next);
+            if closes && stack.last().is_some_and(|open| open.mark == mark) {
+                close(&mut stack, base + i, len, parsed);
+            } else if delimiter_opens(token, prev, next) {
                 stack.push(Open {
                     mark,
                     content_start: base + i + len,
@@ -142,6 +217,33 @@ fn parse_inline(text: &str, base: usize, parsed: &mut Parsed) {
             continue;
         }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+}
+
+/// Whether a word character (letter, digit, or underscore) sits at a boundary.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether a delimiter token may open a run, from the characters around it.
+///
+/// `_` needs a word boundary so identifiers stay literal. `*` (and `**`) needs
+/// a non-space after it, so `2 * 3` keeps its asterisks. Every other token is
+/// always allowed to open.
+fn delimiter_opens(token: &str, prev: Option<char>, next: Option<char>) -> bool {
+    match token {
+        "_" => !prev.is_some_and(is_word) && next.is_some_and(|c| !c.is_whitespace()),
+        "*" | "**" => next.is_some_and(|c| !c.is_whitespace()),
+        _ => true,
+    }
+}
+
+/// Whether a delimiter token may close a run, the mirror of [`delimiter_opens`].
+fn delimiter_closes(token: &str, prev: Option<char>, next: Option<char>) -> bool {
+    match token {
+        "_" => !next.is_some_and(is_word) && prev.is_some_and(|c| !c.is_whitespace()),
+        "*" | "**" => prev.is_some_and(|c| !c.is_whitespace()),
+        _ => true,
     }
 }
 
@@ -296,5 +398,84 @@ mod tests {
     #[test]
     fn blank_lines_produce_nothing() {
         assert_eq!(parse("one\n\ntwo\n"), Parsed::default());
+    }
+
+    #[test]
+    fn code_spans_are_tinted_and_hide_their_inner_markers() {
+        let source = "`my_var_name`";
+        assert_eq!(marks_of(source), vec![(1..12, Mark::Code)]);
+        assert_eq!(markers_of(source), vec![0..1, 12..13]);
+        assert_eq!(&source[1..12], "my_var_name");
+    }
+
+    #[test]
+    fn an_unclosed_backtick_stays_literal() {
+        assert!(parse("`open").content.is_empty());
+        assert!(parse("`open").markers.is_empty());
+    }
+
+    #[test]
+    fn underscore_emphasis_needs_a_word_boundary() {
+        for source in ["my_var_name", "a_b_c", "see https://x.com/a_b_c"] {
+            let parsed = parse(source);
+            assert!(parsed.content.is_empty(), "source was {source:?}");
+            assert!(parsed.markers.is_empty(), "source was {source:?}");
+        }
+        assert_eq!(marks_of("_ital_ ok"), vec![(1..5, Mark::Italic)]);
+    }
+
+    #[test]
+    fn asterisk_emphasis_needs_non_space_neighbours() {
+        for source in ["2 * 3 * 4", "a * b", "5 * 6"] {
+            let parsed = parse(source);
+            assert!(parsed.content.is_empty(), "source was {source:?}");
+            assert!(parsed.markers.is_empty(), "source was {source:?}");
+        }
+        assert_eq!(marks_of("*ital* ok"), vec![(1..5, Mark::Italic)]);
+    }
+
+    #[test]
+    fn an_indented_bullet_is_still_a_bullet() {
+        let parsed = parse("  - sub item");
+        assert!(parsed.content.is_empty());
+        assert_eq!(parsed.markers, vec![0..4]);
+        assert_eq!(marks_of("  - **sub**"), vec![(6..9, Mark::Bold)]);
+    }
+
+    #[test]
+    fn task_markers_draw_a_checkbox() {
+        let open = parse("- [ ] buy milk");
+        assert!(open.content.is_empty(), "an unchecked box is not styled");
+        assert_eq!(open.markers, vec![0..6]);
+
+        let done = parse("- [x] buy milk");
+        assert_eq!(done.markers, vec![0..6]);
+        assert_eq!(done.content, vec![(6..14, Mark::Done)]);
+    }
+
+    #[test]
+    fn list_prefix_reports_indent_marker_and_next() {
+        assert_eq!(
+            list_prefix("- milk"),
+            Some(("".into(), "- ".into(), "- ".into()))
+        );
+        assert_eq!(
+            list_prefix("3. x"),
+            Some(("".into(), "3. ".into(), "4. ".into()))
+        );
+        assert_eq!(
+            list_prefix("- [x] x"),
+            Some(("".into(), "- [x] ".into(), "- [ ] ".into()))
+        );
+        assert_eq!(
+            list_prefix("- [ ] x"),
+            Some(("".into(), "- [ ] ".into(), "- [ ] ".into()))
+        );
+        assert_eq!(
+            list_prefix("  * sub"),
+            Some(("  ".into(), "* ".into(), "* ".into()))
+        );
+        assert_eq!(list_prefix("plain line"), None);
+        assert_eq!(list_prefix("# heading"), None);
     }
 }
