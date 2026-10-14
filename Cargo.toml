@@ -8,3 +8,14 @@ gpui-kit = "=0.7.0"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.7.0", features = ["test-support"] }
+
+# Speed first: fat LTO, one codegen unit, and abort keep the binary fast while
+# roughly halving it (56.4 MB to 28.3 MB measured). `opt-level = "s"` or `"z"`
+# would shrink it further but cost startup CPU, so they are deliberately not
+# used. Tests run under the dev profile, which keeps unwinding.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+strip = true

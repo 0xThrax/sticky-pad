@@ -441,7 +441,7 @@ impl Pad {
     }
 
     fn toggle_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_lines(HEADING_PREFIX, window, cx);
+        self.rewrite_lines(window, cx, toggle_heading_line);
     }
 
     /// Cycle every line the selection touches through plain, `- [ ] `, `- [x] `.
@@ -645,6 +645,31 @@ fn toggle_line(line: &str, prefix: &str) -> String {
     }
 }
 
+/// Set an H1 heading on one line, or remove the heading when it already is one.
+///
+/// A line that is already a heading at any level (`#` to `######` and a space) is
+/// rewritten to H1, and an H1 line is stripped, so the key changes the level
+/// instead of stacking another marker: `## Sub` becomes `# Sub`, and a second
+/// press leaves `Sub`. A list or task line is left alone, so the heading key
+/// cannot swallow its `- ` or `- [ ] ` marker. A `#` with no following space is
+/// not a heading, so the line gets a fresh marker.
+fn toggle_heading_line(line: &str) -> String {
+    if markdown::list_prefix(line).is_some() {
+        return line.to_string();
+    }
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if hashes > 0 && hashes <= 6 && line[hashes..].starts_with(' ') {
+        let rest = &line[hashes + 1..];
+        if hashes == 1 {
+            rest.to_string()
+        } else {
+            format!("{HEADING_PREFIX}{rest}")
+        }
+    } else {
+        format!("{HEADING_PREFIX}{line}")
+    }
+}
+
 /// Move one line through plain, `- [ ] `, and `- [x] `.
 fn cycle_task_line(line: &str) -> String {
     let Some((indent, marker, _)) = markdown::list_prefix(line) else {
@@ -759,7 +784,124 @@ impl InputHighlighter for MarkdownHighlighter {
 
 /// Split `range` at every mark boundary and style each piece, so the runs come
 /// back ordered, non-overlapping, and covering exactly `range`.
+///
+/// One ordered sweep over the marks replaces the old scan of every mark for
+/// every cut: each mark is clipped to `range` once, its two edges drive a cursor
+/// that walks the boundaries left to right, and the active marks at a boundary
+/// are known without re-reading the whole list. The content marks of a run are
+/// applied in the parser's order, so the output is byte-identical to
+/// [`highlight_runs_reference`].
 fn highlight_runs(
+    source: &str,
+    parsed: &Parsed,
+    range: &Range<usize>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let start = range.start.min(source.len());
+    let end = range.end.min(source.len());
+    if start >= end {
+        return Vec::new();
+    }
+
+    // Clip every mark to the visible range and drop the ones that miss it.
+    let content: Vec<(Range<usize>, Mark)> = parsed
+        .content
+        .iter()
+        .filter_map(|(span, mark)| clip_span(span, start, end).map(|span| (span, *mark)))
+        .collect();
+    let markers: Vec<Range<usize>> = parsed
+        .markers
+        .iter()
+        .filter_map(|span| clip_span(span, start, end))
+        .collect();
+
+    // Every clipped edge is a boundary of the run layout. `parsed` is not in
+    // source order, so the cuts and the edge cursors start from sorted copies.
+    let mut cuts = Vec::with_capacity(2 * (content.len() + markers.len()) + 2);
+    cuts.push(start);
+    cuts.push(end);
+    for (span, _) in &content {
+        cuts.push(span.start);
+        cuts.push(span.end);
+    }
+    for span in &markers {
+        cuts.push(span.start);
+        cuts.push(span.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut content_start: Vec<usize> = (0..content.len()).collect();
+    content_start.sort_unstable_by_key(|&i| content[i].0.start);
+    let mut content_end: Vec<usize> = (0..content.len()).collect();
+    content_end.sort_unstable_by_key(|&i| content[i].0.end);
+    let mut marker_start: Vec<usize> = (0..markers.len()).collect();
+    marker_start.sort_unstable_by_key(|&i| markers[i].start);
+    let mut marker_end: Vec<usize> = (0..markers.len()).collect();
+    marker_end.sort_unstable_by_key(|&i| markers[i].end);
+
+    let mut runs = Vec::with_capacity(cuts.len().saturating_sub(1));
+    // Content indexes active at the current boundary, kept ascending so styles
+    // apply in the parser's order.
+    let mut active_content: Vec<usize> = Vec::new();
+    let mut active_markers = 0usize;
+    let mut next_start = 0; // cursor into `content_start`
+    let mut next_end = 0; // cursor into `content_end`
+    let mut next_marker_start = 0; // cursor into `marker_start`
+    let mut next_marker_end = 0; // cursor into `marker_end`
+
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        // A mark is live for this run when it started at or before `from` and
+        // has not ended at or before it yet.
+        while next_start < content_start.len() && content[content_start[next_start]].0.start <= from
+        {
+            let ix = content_start[next_start];
+            let at = active_content.partition_point(|&active| active < ix);
+            active_content.insert(at, ix);
+            next_start += 1;
+        }
+        while next_end < content_end.len() && content[content_end[next_end]].0.end <= from {
+            let ix = content_end[next_end];
+            if let Some(pos) = active_content.iter().position(|&active| active == ix) {
+                active_content.remove(pos);
+            }
+            next_end += 1;
+        }
+        while next_marker_start < marker_start.len()
+            && markers[marker_start[next_marker_start]].start <= from
+        {
+            active_markers += 1;
+            next_marker_start += 1;
+        }
+        while next_marker_end < marker_end.len() && markers[marker_end[next_marker_end]].end <= from
+        {
+            active_markers -= 1;
+            next_marker_end += 1;
+        }
+
+        if from >= to {
+            continue;
+        }
+        let mut style = HighlightStyle::default();
+        for &ix in &active_content {
+            apply_mark(&mut style, content[ix].1);
+        }
+        // Markers are applied last so their faded ink wins over a run's color.
+        if active_markers > 0 {
+            style.color = Some(theme::muted_ink());
+            style.fade_out = Some(0.6);
+        }
+        runs.push((from..to, style));
+    }
+    runs
+}
+
+/// The pre-sweep `highlight_runs`, kept as the reference the sweep is checked
+/// against. It scans every mark for every cut, so it is quadratic; the test
+/// `the_sweep_matches_the_reference_for_the_test_corpus` proves the sweep
+/// returns exactly these runs.
+#[cfg(test)]
+fn highlight_runs_reference(
     source: &str,
     parsed: &Parsed,
     range: &Range<usize>,
@@ -810,6 +952,13 @@ fn highlight_runs(
         runs.push((from..to, style));
     }
     runs
+}
+
+/// `span` trimmed to `start..end`, or `None` when it does not overlap that span.
+fn clip_span(span: &Range<usize>, start: usize, end: usize) -> Option<Range<usize>> {
+    let from = span.start.max(start);
+    let to = span.end.min(end);
+    (from < to).then_some(from..to)
 }
 
 /// Merge one Markdown format into a run's style.
@@ -1012,8 +1161,9 @@ mod tests {
     use super::{
         BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC,
         Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState, Strikethrough, UNDERLINE, Underline,
-        bind_keys, clamp_range, conflict_name, cycle_task_line, highlight_runs, indent_line,
-        line_region, markdown, outdent_line, remap_offset, toggle_line, unwrap,
+        bind_keys, clamp_range, conflict_name, cycle_task_line, highlight_runs,
+        highlight_runs_reference, indent_line, line_region, markdown, outdent_line, remap_offset,
+        toggle_heading_line, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -1419,6 +1569,40 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join("new.md")).unwrap(),
             "# milk\n# eggs"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_heading_key_replaces_an_existing_heading_instead_of_stacking(cx: &mut TestAppContext) {
+        // The scout reproduced "# ## Sub" and "# - item" through this key. The
+        // key must rewrite the level, remove an H1, and leave a task marker.
+        let dir = dir("t-heading-replace");
+        write_note(&dir, "new.md", "## Sub\n- [ ] task", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        select(&pad, 0..1, cx);
+        action(window, Heading, cx);
+        assert_eq!(value(&pad, cx), "# Sub\n- [ ] task", "H2 becomes H1");
+
+        select(&pad, 0..1, cx);
+        action(window, Heading, cx);
+        assert_eq!(
+            value(&pad, cx),
+            "Sub\n- [ ] task",
+            "a second press removes it"
+        );
+
+        let text = value(&pad, cx);
+        let task = text.find("- [ ]").unwrap();
+        select(&pad, task..task + 1, cx);
+        action(window, Heading, cx);
+        assert_eq!(
+            value(&pad, cx),
+            "Sub\n- [ ] task",
+            "a task line keeps its marker"
         );
 
         fs::remove_dir_all(&dir).unwrap();
@@ -1866,10 +2050,90 @@ mod tests {
             "-   milk",
             "indent is kept"
         );
-        assert_eq!(toggle_line("milk", HEADING_PREFIX), "# milk");
-        assert_eq!(toggle_line("# milk", HEADING_PREFIX), "milk");
         assert_eq!(BULLET_PREFIX, "- ");
         assert_eq!(HEADING_PREFIX, "# ");
+    }
+
+    #[test]
+    fn the_heading_key_replaces_a_level_or_leaves_a_list_marker() {
+        // A plain line gets an H1; a second press removes it.
+        assert_eq!(toggle_heading_line("Sub"), "# Sub");
+        assert_eq!(toggle_heading_line("# Sub"), "Sub");
+        // An existing heading is rewritten to one level, not stacked.
+        assert_eq!(toggle_heading_line("## Sub"), "# Sub");
+        assert_eq!(toggle_heading_line("### Third"), "# Third");
+        assert_eq!(toggle_heading_line("###### Six"), "# Six");
+        // A list or task marker keeps its marker.
+        for line in [
+            "- item",
+            "- [ ] task",
+            "- [x] task",
+            "* item",
+            "+ item",
+            "1. item",
+            "  - sub",
+        ] {
+            assert_eq!(toggle_heading_line(line), line, "line was {line:?}");
+        }
+        // A `#` with no following space is not a heading yet.
+        assert_eq!(toggle_heading_line("#hashtag"), "# #hashtag");
+    }
+
+    #[test]
+    fn the_sweep_matches_the_reference_for_the_test_corpus() {
+        // The note corpus from the markdown and pad tests, plus the nesting and
+        // partial-marker cases that stress the run boundaries.
+        let corpus = [
+            "",
+            "just a note",
+            "buy **milk** today",
+            "an _aside_ here",
+            "an *aside* here",
+            "==now==",
+            "<u>sub</u>",
+            "~~gone~~",
+            "**bold _italic_**",
+            "2 ** 3",
+            "a == b",
+            "**unclosed",
+            "# Title",
+            "#hashtag",
+            "- milk",
+            "- **milk**",
+            "3. milk",
+            "- [x] done",
+            "- [ ] buy milk",
+            "  - sub item",
+            "  - **sub**",
+            "`my_var_name`",
+            "one\ntwo **three**\n",
+            "caf\u{e9} **cr\u{e8}me**",
+            "one\n\ntwo\n",
+            "- **milk**\n==now== <u>here</u>\n",
+            "==a `b` c==",
+            "==outer `code` ==",
+            "# milk\n# eggs",
+            "- milk\n- eggs",
+            "- [x] done\n- [ ] ",
+            "milk\neggs",
+            "## Sub\n### Third\n- item\n- [ ] task",
+            "**a** and ==b== and <u>c</u> and `d` and ~~e~~",
+        ];
+        for source in corpus {
+            let parsed = markdown::parse(source);
+            let mut ranges: Vec<Range<usize>> = vec![0..source.len()];
+            // Every prefix and suffix window, which lands a boundary inside
+            // every marker and content span.
+            for at in 0..=source.len() {
+                ranges.push(0..at);
+                ranges.push(at..source.len());
+            }
+            for range in ranges {
+                let expected = highlight_runs_reference(source, &parsed, &range);
+                let got = highlight_runs(source, &parsed, &range);
+                assert_eq!(got, expected, "source={source:?} range={range:?}");
+            }
+        }
     }
 
     #[test]
