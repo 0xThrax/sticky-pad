@@ -4,7 +4,6 @@ pkgbase = sticky-pad-bin
 	pkgrel = 1
 	url = https://github.com/0xThrax/sticky-pad
 	arch = x86_64
-	arch = aarch64
 	license = MIT
 	depends = glibc
 	depends = libgcc
@@ -24,8 +23,6 @@ pkgbase = sticky-pad-bin
 	options = !strip
 	options = !debug
 	source_x86_64 = https://github.com/0xThrax/sticky-pad/releases/download/v0.1.0/sticky-pad-0.1.0-x86_64-linux.tar.gz
-	sha256sums_x86_64 = SKIP
-	source_aarch64 = https://github.com/0xThrax/sticky-pad/releases/download/v0.1.0/sticky-pad-0.1.0-aarch64-linux.tar.gz
-	sha256sums_aarch64 = SKIP
+	sha256sums_x86_64 = dc9a0089b010770264392a85388a15f9532f22efbe81f948a879f68c8c4c6db4
 
 pkgname = sticky-pad-bin

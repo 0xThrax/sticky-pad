@@ -63,9 +63,12 @@ The version lives only in `Cargo.toml`.
    changelog has the section. It then builds the archives, writes
    `SHA256SUMS`, and publishes a GitHub release whose notes are that changelog
    section.
-4. Publishing to the AUR needs a public repository, so it is pending for now.
-   Once the repository is public, run `packaging/aur/update.sh` on Arch. It
-   sets `pkgver`, records the checksums of the published files, and
-   regenerates `.SRCINFO`. Run `makepkg -si` in each package directory to test
-   it, then commit the result here and push each directory to its AUR
-   repository.
+4. Record the checksums in both PKGBUILDs. On Arch, `packaging/aur/update.sh`
+   sets `pkgver`, downloads the release files to record their checksums, and
+   regenerates `.SRCINFO`. It downloads anonymously, so it works only while the
+   repository is public. For 0.1.0 the checksums were recorded by hand from an
+   authenticated download. Run `makepkg -si` in each package directory to test
+   it, then commit the result here.
+5. Publishing to the AUR needs a public repository, so it is pending for now.
+   Once the repository is public, push each `packaging/aur/` directory to its
+   AUR repository.

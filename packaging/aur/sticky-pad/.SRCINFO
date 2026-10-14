@@ -25,6 +25,6 @@ pkgbase = sticky-pad
 	options = !lto
 	options = !debug
 	source = sticky-pad-0.1.0.tar.gz::https://github.com/0xThrax/sticky-pad/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 7bc0cfd2d65f36e91639a04212d2479dc2398d3a3d823105e724bcf64630ac71
 
 pkgname = sticky-pad

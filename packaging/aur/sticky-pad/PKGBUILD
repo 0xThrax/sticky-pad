@@ -19,7 +19,7 @@ makedepends=(rust git fontconfig)
 # LTO and strips the binary, so a split debug package would be empty.
 options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('7bc0cfd2d65f36e91639a04212d2479dc2398d3a3d823105e724bcf64630ac71')
 
 prepare() {
   cd "$pkgname-$pkgver"

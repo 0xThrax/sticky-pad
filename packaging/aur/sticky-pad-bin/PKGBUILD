@@ -5,7 +5,8 @@ _pkgname=sticky-pad
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Resident Markdown sticky note for Hyprland (prebuilt binary)'
-arch=('x86_64' 'aarch64')
+# aarch64 returns once a release ships an aarch64 archive.
+arch=('x86_64')
 url='https://github.com/0xThrax/sticky-pad'
 license=('MIT')
 depends=(
@@ -19,9 +20,7 @@ conflicts=("$_pkgname")
 # The release binary is already stripped.
 options=('!strip' '!debug')
 source_x86_64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-x86_64-linux.tar.gz")
-source_aarch64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-aarch64-linux.tar.gz")
-sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
+sha256sums_x86_64=('dc9a0089b010770264392a85388a15f9532f22efbe81f948a879f68c8c4c6db4')
 
 package() {
   cd "$_pkgname-$pkgver-$CARCH-linux"

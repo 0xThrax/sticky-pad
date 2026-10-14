@@ -170,16 +170,16 @@ If the pad shows no window or renders wrongly, start it with `STICKY_PAD_GL=1`.
 ## Footprint
 
 Measured on 2026-10-14 on one laptop (AMD Radeon 680M, Hyprland 0.56.2). The
-pad was the release archive built on Ubuntu 24.04 by the release recipe and
-installed as `sticky-pad-bin`. It was started through `uwsm-app`, the way the
+pad was the v0.1.0 release archive, built on Ubuntu 24.04 by the release
+recipe and installed as `sticky-pad-bin`. It was started through `uwsm-app`, the way the
 Omarchy plugin starts it, and measured hidden, 5 seconds after start:
 
 | | Default | `STICKY_PAD_GL=1` |
 |---|---|---|
-| Binary size | 29.3 MB | 29.3 MB |
+| Binary size | 28.5 MB | 28.5 MB |
 | Resident memory (RSS) | 65 MB | 125 MB |
-| Threads | 22 | 29 |
-| CPU time over the next 30 s, hidden | 30 ms | 10 ms |
+| Threads | 22 to 23 | 29 |
+| CPU time over the next 30 s, hidden | 20 ms | 20 ms |
 
 Most of the binary is gpui itself: the UI framework, the GPU stack, and the
 D-Bus, X11, and image code it always compiles in. Other GPUs and drivers will

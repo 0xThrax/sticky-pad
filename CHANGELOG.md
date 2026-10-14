@@ -5,7 +5,7 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## 0.1.0
 
-The first public release.
+The first release.
 
 ### The pad
 
