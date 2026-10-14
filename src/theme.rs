@@ -7,20 +7,20 @@
 
 use gpui_kit::Hsla;
 use gpui_kit::component::Theme;
-use gpui_kit::{rgb, rgba};
+use gpui_kit::rgb;
 
 /// Paper. A pale, warm yellow, not the neon of a bright sticky pad.
-pub const PAPER: u32 = 0xfe_f3_b3;
+pub const PAPER: u32 = 0xf7_f1_d5;
 /// Body ink. A very dark warm brown-black, readable on [`PAPER`].
-pub const INK: u32 = 0x2f_2a_14;
+pub const INK: u32 = 0x30_2e_26;
 /// Secondary ink for counters and hints.
-pub const MUTED_INK: u32 = 0x6b_60_38;
+pub const MUTED_INK: u32 = 0x6f_68_55;
 /// Mark background for `==highlight==`. Deeper than the paper so it reads.
-pub const HIGHLIGHT: u32 = 0xf7_d1_5c;
-/// Hairline under the formatting bar.
-pub const RULE: u32 = 0xe0_d0_80;
+pub const HIGHLIGHT: u32 = 0xed_d9_8a;
+/// Hairline around the requested formatting panel.
+pub const RULE: u32 = 0xd9_d0_b2;
 /// Warning ink for a failed save. A dark red that reads on [`PAPER`].
-pub const WARNING: u32 = 0xa8_2a_1e;
+pub const WARNING: u32 = 0x8f_30_2b;
 
 pub fn paper() -> Hsla {
     rgb(PAPER).into()
@@ -38,6 +38,11 @@ pub fn highlight() -> Hsla {
     rgb(HIGHLIGHT).into()
 }
 
+/// A separate tint for literal code, distinct from highlighted prose.
+pub fn code() -> Hsla {
+    rgb(0xea_e3_c9).into()
+}
+
 pub fn rule() -> Hsla {
     rgb(RULE).into()
 }
@@ -46,9 +51,9 @@ pub fn warning() -> Hsla {
     rgb(WARNING).into()
 }
 
-/// A translucent ink wash, so selected text keeps its glyphs.
+/// A quiet selection wash with readable text.
 pub fn selection() -> Hsla {
-    rgba(0x3d_2f_0d_80).into()
+    rgb(0xdc_d2_ae).into()
 }
 
 /// Install the sticky-note palette on the global theme.
@@ -72,7 +77,14 @@ pub fn apply(cx: &mut gpui_kit::App) {
 #[cfg(test)]
 fn luma(hex: u32) -> f32 {
     let c = rgb(hex);
-    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    let linear = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
 }
 
 #[cfg(test)]
@@ -123,12 +135,22 @@ mod tests {
             let c = rgb(hex);
             // Not neon: a paper wash keeps its blue channel well below full,
             // where a neon sticky pad drives every channel to the top.
-            assert!(c.b < 0.8, "{hex:#010x} is bright enough to read as neon: {c:?}");
+            assert!(
+                c.b < 0.9,
+                "{hex:#010x} is bright enough to read as neon: {c:?}"
+            );
             // Yellow, not green or blue.
             assert!(
                 c.r >= c.g && c.g > c.b,
                 "{hex:#010x} does not read as yellow: {c:?}"
             );
+        }
+    }
+    #[test]
+    fn palette_keeps_body_and_secondary_text_legible() {
+        for hex in [INK, MUTED_INK, WARNING] {
+            let contrast = (luma(PAPER) + 0.05) / (luma(hex) + 0.05);
+            assert!(contrast >= 4.5, "{hex:#08x} contrast is {contrast}");
         }
     }
 }

@@ -3,18 +3,21 @@
 A resident floating sticky note for Omarchy/Hyprland. Press `SUPER+N` and type.
 Escape hides the pad; the process keeps running, so the next press is instant.
 
-The pad is a sheet of pale yellow paper with dark ink on it. It is one surface:
+The pad is a sheet of quiet warm paper with dark ink on it. It is one surface:
 the note itself. While you type, its basic Markdown renders inline, so
 `**bold**` and `_italic_` show as formatted text in the same place you edit,
-with the markers faded. A slim bar along the top applies the formats. When the
-pad loses focus it shows the note as formatted Markdown, with the markers gone
+with active markers in secondary ink. The footer's `Aa` control opens formatting
+on request. When the pad loses focus it shows the note as formatted Markdown, with the markers gone
 and headings, lists, and checkboxes drawn; taking focus brings the editor back.
+At rest, H1 through H6 use 28, 23, 20, 18, 16, and 16 px type. H6 is italic.
+The editor uses the same heading weights and italic distinction at body size
+because its highlighter cannot resize text.
 
 Markers show only on the block your caret is in: one heading, one paragraph, or
 one list item, its wrapped lines included. Move the caret and the `**`, `_`,
 `==`, `~~`, backtick, and heading `#` markers appear there and are drawn fully
 transparent on every other block. Selecting several blocks shows the markers in
-each of them. List and task markers (`- `, `1. `, `- [ ] `, `- [x] `) stay faded
+each of them. List and task markers (`- `, `1. `, `- [ ] `, `- [x] `) stay muted
 but visible on every line, so an indent never loses its bullet.
 
 The editor cannot collapse or resize a marker it draws transparent, so a hidden
@@ -26,7 +29,7 @@ The note file is never rewritten by either view; only the drawing differs.
 Inline formats: `**bold**`, `_italic_` (or `*italic*`), `==highlight==`,
 `<u>underline</u>`, `~~strikethrough~~`, `` `code` ``, `# heading`, and `- `,
 `* `, `+ `, or `1. ` bullet lists, including indented sub-bullets. A task item
-`- [ ] ` draws a faded box and `- [x] ` strikes the text through in muted ink.
+`- [ ] ` draws a muted box and `- [x] ` strikes the text through in muted ink.
 `_` and `*` only format at a word boundary, so `my_var_name`, URLs, and
 `2 * 3 * 4` stay literal, and a backtick span keeps its contents literal too.
 
@@ -43,7 +46,8 @@ Markdown source and only draws it formatted inline.
 | `SUPER+N` | show, hide (toggle), or focus the pad |
 | `SUPER`+left-drag | move the pad; the position sticks across hide/show |
 | `SUPER`+right-drag | resize the pad |
-| `Escape` | save and hide the pad |
+| `Escape` | close formatting first, otherwise save and hide the pad |
+| `F6` | focus `Aa`. Enter or Space opens formatting. Tab moves between controls |
 | `Ctrl+N` | new note |
 | `Ctrl+PageUp` | newer note |
 | `Ctrl+PageDown` | older note |
@@ -63,9 +67,9 @@ Markdown source and only draws it formatted inline.
 
 Each format key is a toggle: press it on text that already carries the markers
 and the markers come back off. With nothing selected it inserts the markers and
-leaves the caret between them. Each format key saves at once. The formatting bar
-along the top has a control for each of these and applies the same toggle to the
-current selection.
+leaves the caret between them. Each format key saves at once. The `Aa` panel
+has a control for each of these and applies the same toggle to the current
+selection. It also offers H2 through H6 and Body text.
 
 `Ctrl+Shift+1` always targets an H1: on a line that is already a heading at any
 level from `#` to `######` it rewrites the level to `# `, and a second press on
@@ -211,8 +215,9 @@ Run these after the operator steps and an install:
 
 - L1 Press `SUPER+N` with Sticky Pad not running. The pad appears within about
   1 s and accepts typing without a click.
-- L2 The pad is pale yellow with dark ink, and a slim formatting bar sits above
-  the note.
+- L2 The pad has quiet warm paper and dark ink. Formatting stays behind `Aa`.
+  Body text uses 16 px type and 24 px lines. Padding is 24 px at widths of
+  420 px or more, and 16 px below. The centered text column stops at 720 px.
 - L3 Press `Escape`. The pad disappears. `hyprctl clients -j` shows class
   `sticky-pad` on `special:sticky-pad`.
 - L4 Press `SUPER+N`. The pad appears on the current workspace and keystrokes go
@@ -224,8 +229,10 @@ Run these after the operator steps and an install:
   the note file holds `**word**`. Press `Ctrl+B` again and both markers come off.
 - L8 Press `Ctrl+I`, `Ctrl+H`, and `Ctrl+U` on a word. The inline view shows it
   italic, highlighted, and underlined. Press `Ctrl+Shift+8` to bullet the line.
-- L9 Click each formatting-bar control. It applies the same marker the matching
-  key does, the formatted note updates inline, and the file changes at once.
+- L9 Open `Aa`, then click each formatting control. It applies the same marker
+  the matching key does, the formatted note updates inline, and the file changes at once.
+  F6 focuses `Aa`. Enter opens it. Tab reaches each action. Escape closes the
+  panel and restores the editor selection before a second Escape hides the pad.
 - L10 Kill the process with `pkill -x sticky-pad`. The last typed text is on disk.
 - L11 `hyprctl configerrors` prints nothing.
 - L12 Move the pad with `SUPER`+left-drag, press `SUPER+N` to hide, then
@@ -271,7 +278,8 @@ click-to-caret with a block fallback, and carrying the editor's scroll), the
 caret-block reveal (inline delimiters hidden off the caret's block, list markers
 kept visible, a selection revealing every block it touches, and focus alone
 never revealing the whole note), the keyboard loop,
-each format key, each format-bar control, Enter continuing and ending a list,
+each format key, each requested formatting control, Enter continuing and ending
+a list,
 `Ctrl+Enter` cycling a checklist, `Tab` and `Shift+Tab` on a list line, the caret
 staying put when the window regains focus, picking up outside edits on
 activation (reload, a new file, and a conflict copy), and trashing then restoring

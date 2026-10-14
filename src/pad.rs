@@ -18,12 +18,13 @@ use gpui_kit::base::{
     MarkdownNode, MarkdownParseContext, MarkdownPlugin, RangeHighlight, SelectionFormat, TextView,
     TextViewState, TextViewStyle, markdown_ast,
 };
-use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, FoldRange, HighlightStyleResolver, IndentInline, InputEdit,
     InputEvent, InputHighlighter, InputHighlighterFactory, OutdentInline, Position, Rope,
 };
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::hide;
@@ -37,6 +38,7 @@ actions!(
         Bold,
         Bullet,
         Heading,
+        FocusFormatting,
         Hide,
         Highlight,
         Italic,
@@ -65,6 +67,67 @@ const UNDERLINE: (&str, &str) = ("<u>", "</u>");
 const HIGHLIGHT: (&str, &str) = ("==", "==");
 const STRIKETHROUGH: (&str, &str) = ("~~", "~~");
 
+#[derive(Clone, Copy)]
+enum Format {
+    Inline((&'static str, &'static str)),
+    Bullet,
+    Checklist,
+    Heading,
+    Level(usize),
+}
+
+const FORMATTING_TOOLS: [(&str, &str, &str, Format); 14] = [
+    ("Bold", "format-bold", "Bold (Ctrl+B)", Format::Inline(BOLD)),
+    (
+        "Italic",
+        "format-italic",
+        "Italic (Ctrl+I)",
+        Format::Inline(ITALIC),
+    ),
+    (
+        "Underline",
+        "format-underline",
+        "Underline (Ctrl+U)",
+        Format::Inline(UNDERLINE),
+    ),
+    (
+        "Strike",
+        "format-strikethrough",
+        "Strikethrough (Ctrl+Shift+X)",
+        Format::Inline(STRIKETHROUGH),
+    ),
+    (
+        "Highlight",
+        "format-highlight",
+        "Highlight (Ctrl+H)",
+        Format::Inline(HIGHLIGHT),
+    ),
+    (
+        "Bullet",
+        "format-bullet",
+        "Bullet (Ctrl+Shift+8)",
+        Format::Bullet,
+    ),
+    (
+        "Checklist",
+        "format-checklist",
+        "Checklist (Ctrl+Enter)",
+        Format::Checklist,
+    ),
+    (
+        "H1",
+        "format-heading",
+        "Heading 1 toggle (Ctrl+Shift+1)",
+        Format::Heading,
+    ),
+    ("H2", "format-h2", "Heading 2", Format::Level(2)),
+    ("H3", "format-h3", "Heading 3", Format::Level(3)),
+    ("H4", "format-h4", "Heading 4", Format::Level(4)),
+    ("H5", "format-h5", "Heading 5", Format::Level(5)),
+    ("H6", "format-h6", "Heading 6", Format::Level(6)),
+    ("Body", "format-body", "Body text", Format::Level(0)),
+];
+
 /// The editor's selected byte range, shared from [`Pad`] to its highlighter.
 ///
 /// `Pad` writes the caret's collapsed range or the selection before each draw,
@@ -75,6 +138,7 @@ type SharedReveal = Rc<Cell<Option<(usize, usize)>>>;
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Hide, Some(CONTEXT)),
+        KeyBinding::new("f6", FocusFormatting, Some(CONTEXT)),
         KeyBinding::new("ctrl-n", NewNote, None),
         KeyBinding::new("ctrl-pageup", Newer, None),
         KeyBinding::new("ctrl-pagedown", Older, None),
@@ -109,9 +173,11 @@ pub struct Pad {
     /// The last trashed note, as `(trashed path, original path)`, so
     /// `Ctrl+Shift+T` can put it back within this session.
     last_trashed: Option<(PathBuf, PathBuf)>,
-    /// A transient footer line that outranks `save_state` until the next edit.
+    /// A recovery notice that outranks routine save state until the next edit.
     notice: Option<String>,
     focus_handle: FocusHandle,
+    format_focus: FocusHandle,
+    format_open: bool,
     editor: Entity<EditorState>,
     /// The rendered Markdown shown while the window is not focused.
     at_rest: Entity<TextViewState>,
@@ -141,6 +207,8 @@ impl Pad {
         let reveal: SharedReveal = Rc::new(Cell::new(None));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
+                .placeholder("Write a note…")
+                .soft_wrap(true)
                 .line_number(false)
                 .folding(false)
                 .auto_close(false)
@@ -167,6 +235,8 @@ impl Pad {
             last_trashed: None,
             notice: None,
             focus_handle: cx.focus_handle(),
+            format_focus: cx.focus_handle(),
+            format_open: false,
             editor,
             at_rest,
             at_rest_display: AtRestDisplay::new(""),
@@ -294,6 +364,7 @@ impl Pad {
     /// clamped to the rendered range.
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
         self.focused = false;
+        self.format_open = false;
         self.refresh_at_rest(cx);
         self.at_rest
             .update(cx, |state, cx| state.clear_selection(cx));
@@ -352,7 +423,9 @@ impl Pad {
                 return;
             }
         };
-        self.notice = Some(format!("changed on disk; saved as {saved}"));
+        self.notice = Some(format!(
+            "Outside version saved as {saved}. Current text kept."
+        ));
         cx.notify();
     }
 
@@ -508,6 +581,11 @@ impl Pad {
         let modified = fs::metadata(&target)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
+        let restored_name = target
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         self.store.notes.insert(
             0,
             Note {
@@ -517,11 +595,18 @@ impl Pad {
             },
         );
         self.load(0, window, cx);
-        self.notice = Some(format!("restored {name}"));
+        self.notice = Some(format!("Restored {restored_name}"));
         cx.notify();
     }
 
-    fn hide_pad(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn hide_pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.format_open {
+            self.format_open = false;
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+            return;
+        }
         self.save_task = None;
         self.flush_current(cx);
         hide::request();
@@ -620,6 +705,9 @@ impl Pad {
 
     /// Enter continues a list; Ctrl+Enter cycles checklists.
     fn on_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
         if action.secondary {
             self.cycle_checklist(window, cx);
             cx.stop_propagation();
@@ -664,9 +752,76 @@ impl Pad {
         self.save_now(cx);
     }
 
-    /// One labeled toolbar control. The caller attaches its click handler.
-    fn tool(label: &'static str, id: &'static str) -> Button {
-        Button::new(id).cursor_pointer().px_2().py_1().label(label)
+    fn toggle_formatting(&mut self, cx: &mut Context<Self>) {
+        self.format_open = !self.format_open;
+        cx.notify();
+    }
+
+    /// Failures and recovery notices occupy the state lane before routine saves.
+    fn footer_status(&self) -> (String, bool) {
+        if let SaveState::Failed(reason) = &self.save_state {
+            return (format!("Not saved. {reason}"), true);
+        }
+        if let Some(notice) = &self.notice {
+            return (notice.clone(), false);
+        }
+        (
+            match self.save_state {
+                SaveState::Pending => "Editing",
+                SaveState::Saved => "Saved",
+                SaveState::Clean => "",
+                SaveState::Failed(_) => unreachable!(),
+            }
+            .into(),
+            false,
+        )
+    }
+
+    fn formatting_panel(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("format-panel")
+            .test_support()
+            .w_full()
+            .max_h(max_height)
+            .overflow_y_scroll()
+            .flex_wrap()
+            .flex_none()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(theme::rule())
+            .text_color(theme::muted_ink())
+            .children(FORMATTING_TOOLS.iter().map(|&(label, id, hint, format)| {
+                div()
+                    .id(id)
+                    .test_support()
+                    .tab_index(2)
+                    .role(accesskit::Role::Button)
+                    .aria_label(label)
+                    .aria_description(hint)
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .border_1()
+                    .border_color(theme::rule())
+                    .hover(|style| style.bg(theme::selection()))
+                    .focus_visible(|style| style.border_color(theme::muted_ink()))
+                    // GPUI synthesizes Enter/Space clicks for a focused control.
+                    // Pointer use keeps the editor's selection and caret.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| match format {
+                        Format::Inline(pair) => this.format_selection(pair, window, cx),
+                        Format::Bullet => this.toggle_bullet(window, cx),
+                        Format::Checklist => this.cycle_checklist(window, cx),
+                        Format::Heading => this.toggle_heading(window, cx),
+                        Format::Level(level) => {
+                            this.rewrite_lines(window, cx, |line| set_heading_line(line, level))
+                        }
+                    }))
+            }))
     }
 
     /// Which editing surface the render should build.
@@ -767,7 +922,7 @@ impl Pad {
     }
 
     /// The unfocused rendering of the note, reading the in-memory buffer.
-    fn at_rest_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn at_rest_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("at-rest")
             .test_support()
@@ -780,11 +935,18 @@ impl Pad {
                     this.on_at_rest_click(event.position, window, cx)
                 }),
             )
+            .when(self.at_rest_display.text.is_empty(), |view| {
+                view.child(div().text_color(theme::muted_ink()).child("Write a note…"))
+            })
             .child(
                 TextView::new(&self.at_rest)
                     .selectable(true)
                     .plugin(LiteralUnderlineTag)
-                    .style(at_rest_style())
+                    .style(at_rest_style(window.rem_size()))
+                    // The heading callback is level-only. Cancel its leading
+                    // space on the first block without touching later headings.
+                    .mt(px(-first_heading_space(&self.at_rest_display.text)))
+                    .line_height(px(24.))
                     .font_family(cx.theme().font_family.clone())
                     .text_size(px(AT_REST_BODY_PX)),
             )
@@ -844,7 +1006,7 @@ fn heading_scale(line: &str) -> f32 {
     if hashes == 0 || !line[hashes..].starts_with(' ') {
         return 1.;
     }
-    AT_REST_HEADING_PX[hashes - 1] / AT_REST_BODY_PX
+    HEADING_STYLES[hashes - 1].size / AT_REST_BODY_PX
 }
 
 /// The editor buffer prepared for the at-rest [`TextView`], with an offset map.
@@ -977,14 +1139,79 @@ fn at_rest_highlight_ranges(body: &str, parsed: &Parsed, rendered: &str) -> Vec<
 
 /// Body text size shared by both surfaces, in pixels.
 const AT_REST_BODY_PX: f32 = 16.;
-/// Rendered heading sizes for H1..H6, kept near the body so a heading line
-/// reflows as little as possible when the editor takes focus.
-///
-/// The captain has not yet judged this scale against the 16 px body and may
-/// want it changed, so it lives here as the one place the numbers appear: the
-/// heading style in [`at_rest_style`] and the click estimate in
-/// [`estimate_block_height`] both read it, and nothing else hardcodes a size.
-const AT_REST_HEADING_PX: [f32; 6] = [22., 19., 17.5, 16.5, 16., 16.];
+/// Approved at-rest hierarchy, in logical pixels. Keep the complete scale here:
+/// TextView can size headings, but the editor's HighlightStyle cannot. Both
+/// surfaces use these weights and italics, and the click estimate uses the sizes.
+#[derive(Clone, Copy)]
+struct HeadingStyle {
+    size: f32,
+    line: f32,
+    weight: FontWeight,
+    italic: bool,
+    before: f32,
+    after: f32,
+}
+
+const HEADING_STYLES: [HeadingStyle; 6] = [
+    HeadingStyle {
+        size: 28.,
+        line: 34.,
+        weight: FontWeight::BOLD,
+        italic: false,
+        before: 24.,
+        after: 12.,
+    },
+    HeadingStyle {
+        size: 23.,
+        line: 29.,
+        weight: FontWeight::BOLD,
+        italic: false,
+        before: 20.,
+        after: 8.,
+    },
+    HeadingStyle {
+        size: 20.,
+        line: 27.,
+        weight: FontWeight::SEMIBOLD,
+        italic: false,
+        before: 16.,
+        after: 8.,
+    },
+    HeadingStyle {
+        size: 18.,
+        line: 26.,
+        weight: FontWeight::SEMIBOLD,
+        italic: false,
+        before: 16.,
+        after: 6.,
+    },
+    HeadingStyle {
+        size: 16.,
+        line: 24.,
+        weight: FontWeight::BOLD,
+        italic: false,
+        before: 12.,
+        after: 6.,
+    },
+    HeadingStyle {
+        size: 16.,
+        line: 24.,
+        weight: FontWeight::SEMIBOLD,
+        italic: true,
+        before: 12.,
+        after: 6.,
+    },
+];
+
+fn first_heading_space(source: &str) -> f32 {
+    let first = source
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    markdown::heading_marker(first)
+        .map(|len| HEADING_STYLES[len - 2].before)
+        .unwrap_or(0.)
+}
 
 /// The editing surface the pad paints; see [`Pad::surface`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -993,34 +1220,48 @@ enum Surface {
     AtRest,
 }
 
-/// The at-rest Markdown style: the pad's ink on its paper, with a heading scale
-/// kept close to the 16 px body.
-///
-/// The editor cannot size a heading (its `HighlightStyle` has no font-size
-/// field), so it draws every heading at body size. Sizing rendered headings a
-/// few pixels above the body still shows the note's structure while keeping the
-/// reflow on focus small, which the PR body documents as a visible difference.
-fn at_rest_style() -> TextViewStyle {
+fn note_padding(width: Pixels) -> Pixels {
+    px(if width < px(420.) { 16. } else { 24. })
+}
+
+fn at_rest_style(rem_size: Pixels) -> TextViewStyle {
     TextViewStyle::default()
         .with_foreground(theme::ink())
         .with_muted_foreground(theme::muted_ink())
         .with_selection(theme::selection())
         .with_border(theme::rule())
-        .with_code_background(theme::rule())
-        .with_heading(|level| {
-            let size = AT_REST_HEADING_PX
-                .get((level as usize).saturating_sub(1))
-                .copied()
-                .unwrap_or(AT_REST_BODY_PX);
-            let weight = match level {
-                1 => FontWeight::BOLD,
-                2..=5 => FontWeight::SEMIBOLD,
-                _ => FontWeight::MEDIUM,
-            };
-            StyleRefinement::default()
-                .text_size(px(size))
-                .font_weight(weight)
+        .with_code_background(theme::code())
+        .with_inline_code(HighlightStyle {
+            background_color: Some(theme::code()),
+            ..Default::default()
         })
+        .with_paragraph_gap(rems(12. / rem_size.as_f32()))
+        .with_heading(|level| {
+            let heading = HEADING_STYLES[(level.clamp(1, 6) - 1) as usize];
+            let mut style = StyleRefinement::default()
+                .text_size(px(heading.size))
+                .line_height(px(heading.line))
+                .font_weight(heading.weight)
+                .mt(px(heading.before))
+                .pb(px(heading.after));
+            if heading.italic {
+                style.text.font_style = Some(FontStyle::Italic);
+            }
+            style
+        })
+}
+
+/// Resolve the heading level from its source line, including viewport-clipped
+/// spans, without parsing the document again for each highlighted run.
+fn apply_heading(style: &mut HighlightStyle, source: &str, start: usize) {
+    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    if let Some(len) = markdown::heading_marker(&source[line_start..]) {
+        let heading = HEADING_STYLES[len - 2];
+        style.font_weight = Some(heading.weight);
+        if heading.italic {
+            style.font_style = Some(FontStyle::Italic);
+        }
+    }
 }
 
 /// Rewrite every line in `region` with `transform`, keeping the caret's line and
@@ -1159,6 +1400,19 @@ fn toggle_heading_line(line: &str) -> String {
         }
     } else {
         format!("{HEADING_PREFIX}{line}")
+    }
+}
+
+/// Set an explicit heading level from the panel, preserving list/task markers.
+fn set_heading_line(line: &str, level: usize) -> String {
+    if markdown::list_prefix(line).is_some() {
+        return line.into();
+    }
+    let content = markdown::heading_marker(line).map_or(line, |len| &line[len..]);
+    if level == 0 {
+        content.into()
+    } else {
+        format!("{} {content}", "#".repeat(level))
     }
 }
 
@@ -1425,12 +1679,15 @@ fn highlight_runs(
         let mut style = HighlightStyle::default();
         for &ix in &active_content {
             apply_mark(&mut style, content[ix].1);
+            if content[ix].1 == Mark::Heading {
+                apply_heading(&mut style, source, content[ix].0.start);
+            }
         }
         // Markers are applied last so their ink wins over a run's color. A
-        // visible marker is faded; a hidden one is transparent.
+        // visible marker uses secondary ink; a hidden one is transparent.
         if active_markers > 0 {
             style.color = Some(theme::muted_ink());
-            style.fade_out = Some(0.6);
+            style.fade_out = Some(0.0);
         } else if active_hidden > 0 {
             style.color = Some(theme::muted_ink());
             style.fade_out = Some(1.0);
@@ -1501,10 +1758,13 @@ fn highlight_runs_reference(
         for (span, mark) in &parsed.content {
             if span.start <= from && span.end >= to {
                 apply_mark(&mut style, *mark);
+                if *mark == Mark::Heading {
+                    apply_heading(&mut style, source, span.start);
+                }
             }
         }
         // Markers are applied last so their ink wins over a run's color. A
-        // visible marker is faded; a hidden one is transparent.
+        // visible marker uses secondary ink; a hidden one is transparent.
         let visible = markers
             .iter()
             .any(|(span, hidden)| !hidden && span.start <= from && span.end >= to);
@@ -1513,7 +1773,7 @@ fn highlight_runs_reference(
             .any(|(span, hidden)| *hidden && span.start <= from && span.end >= to);
         if visible {
             style.color = Some(theme::muted_ink());
-            style.fade_out = Some(0.6);
+            style.fade_out = Some(0.0);
         } else if hidden {
             style.color = Some(theme::muted_ink());
             style.fade_out = Some(1.0);
@@ -1542,7 +1802,7 @@ fn apply_mark(style: &mut HighlightStyle, mark: Mark) {
             });
         }
         Mark::Highlight => style.background_color = Some(theme::highlight()),
-        Mark::Code => style.background_color = Some(theme::rule()),
+        Mark::Code => style.background_color = Some(theme::code()),
         Mark::Done => {
             style.strikethrough = Some(StrikethroughStyle {
                 thickness: px(1.),
@@ -1566,70 +1826,32 @@ impl Focusable for Pad {
 }
 
 impl Render for Pad {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.store.notes.len();
         let position = if count == 0 { 0 } else { self.current + 1 };
-        let status = if let Some(notice) = &self.notice {
-            div().child(notice.clone())
-        } else {
-            match &self.save_state {
-                SaveState::Pending => div().child("editing"),
-                SaveState::Clean | SaveState::Saved => div().child("saved"),
-                SaveState::Failed(reason) => div()
-                    .text_color(theme::warning())
-                    .child(format!("save failed: {reason}")),
-            }
-        };
-
-        let toolbar = h_flex()
-            .flex_none()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(theme::rule())
-            .text_color(theme::muted_ink())
-            .child(Self::tool("B", "format-bold").font_bold().on_click(
-                cx.listener(|this, _, window, cx| this.format_selection(BOLD, window, cx)),
-            ))
-            .child(Self::tool("I", "format-italic").italic().on_click(
-                cx.listener(|this, _, window, cx| this.format_selection(ITALIC, window, cx)),
-            ))
-            .child(Self::tool("U", "format-underline").underline().on_click(
-                cx.listener(|this, _, window, cx| this.format_selection(UNDERLINE, window, cx)),
-            ))
-            .child(
-                Self::tool("S", "format-strikethrough")
-                    .line_through()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.format_selection(STRIKETHROUGH, window, cx)
-                    })),
-            )
-            .child(
-                Self::tool("==", "format-highlight")
-                    .bg(theme::highlight())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.format_selection(HIGHLIGHT, window, cx)
-                    })),
-            )
-            .child(
-                Self::tool("\u{2022}", "format-bullet")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_bullet(window, cx))),
-            )
-            .child(
-                Self::tool("\u{2611}", "format-checklist")
-                    .on_click(cx.listener(|this, _, window, cx| this.cycle_checklist(window, cx))),
-            )
-            .child(
-                Self::tool("H", "format-heading")
-                    .font_bold()
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_heading(window, cx))),
-            );
+        let (status, failed) = self.footer_status();
+        let padding = note_padding(window.viewport_size().width);
+        let panel_height = window.viewport_size().height * 0.4;
 
         v_flex()
             .size_full()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            .tab_group()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Tab remains indentation in the editor. F6 reaches Aa, then
+                // Tab traverses the requested controls using native tab stops.
+                if event.keystroke.key == "tab"
+                    && !this.editor.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(
                 cx.listener(|this, action: &Enter, window, cx| this.on_enter(action, window, cx)),
             )
@@ -1645,7 +1867,12 @@ impl Render for Pad {
             }))
             .bg(theme::paper())
             .text_color(theme::ink())
+            .font_weight(FontWeight::NORMAL)
             .on_action(cx.listener(|this, _: &Hide, window, cx| this.hide_pad(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusFormatting, window, cx| {
+                this.format_focus.focus(window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_note(window, cx)))
             .on_action(cx.listener(|this, _: &Newer, window, cx| this.switch(-1, window, cx)))
             .on_action(cx.listener(|this, _: &Older, window, cx| this.switch(1, window, cx)))
@@ -1673,38 +1900,96 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &Bullet, window, cx| this.toggle_bullet(window, cx)))
             .on_action(cx.listener(|this, _: &Heading, window, cx| this.toggle_heading(window, cx)))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
-            .child(toolbar)
-            .child(match self.surface() {
-                Surface::Editor => div()
+            .child(
+                h_flex()
+                    .id("text-region")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
-                    .p_4()
+                    .min_w_0()
+                    .justify_center()
+                    .px(padding)
+                    .pt(padding)
+                    .pb(padding)
                     .child(
-                        Editor::new(&self.editor)
-                            .appearance(false)
-                            .font_family(cx.theme().font_family.clone())
-                            .text_size(px(16.))
-                            .h(relative(1.))
-                            .aria_label("Note"),
-                    )
-                    .into_any_element(),
-                Surface::AtRest => div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_4()
-                    .child(self.at_rest_view(cx))
-                    .into_any_element(),
+                        div()
+                            .id("text-column")
+                            .test_support()
+                            .w_full()
+                            .max_w(px(720.))
+                            .h_full()
+                            .min_w_0()
+                            .child(match self.surface() {
+                                Surface::Editor => Editor::new(&self.editor)
+                                    .appearance(false)
+                                    .font_family(cx.theme().font_family.clone())
+                                    .text_size(px(AT_REST_BODY_PX))
+                                    .line_height(px(24.))
+                                    .h(relative(1.))
+                                    .aria_label("Note")
+                                    .into_any_element(),
+                                Surface::AtRest => self.at_rest_view(window, cx).into_any_element(),
+                            }),
+                    ),
+            )
+            .when(self.format_open, |root| {
+                root.child(self.formatting_panel(panel_height, cx))
             })
             .child(
                 h_flex()
+                    .id("footer")
+                    .test_support()
                     .flex_none()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
+                    .min_h(px(36.))
+                    .gap_2()
+                    .px(padding)
                     .text_size(px(12.))
+                    .line_height(px(16.))
                     .text_color(theme::muted_ink())
-                    .child(format!("{position} / {count}"))
-                    .child(status),
+                    .child(div().flex_none().child(format!("{position} / {count}")))
+                    .child(
+                        div()
+                            .id("format-toggle")
+                            .test_support()
+                            .track_focus(&self.format_focus)
+                            .tab_index(1)
+                            .role(accesskit::Role::Button)
+                            .aria_label("Formatting")
+                            .aria_description(
+                                "F6, then Enter. Tab moves between formatting controls.",
+                            )
+                            .w(px(28.))
+                            .h(px(28.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if self.format_focus.is_focused(window) {
+                                theme::muted_ink()
+                            } else {
+                                theme::paper()
+                            })
+                            .hover(|style| style.bg(theme::selection()))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_formatting(cx)))
+                            .child("Aa"),
+                    )
+                    .child(
+                        div()
+                            .id("footer-status")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(panel_height)
+                            .overflow_y_scroll()
+                            .text_right()
+                            .when(failed, |status| status.text_color(theme::warning()))
+                            .child(status),
+                    ),
             )
     }
 }
@@ -1739,12 +2024,12 @@ mod tests {
     };
 
     use super::{
-        AT_REST_BODY_PX, AT_REST_HEADING_PX, AtRestDisplay, BOLD, BULLET_PREFIX, Bold, Bullet,
-        HEADING_PREFIX, HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, SAVE_DELAY,
-        STRIKETHROUGH, SaveState, Strikethrough, Surface, UNDERLINE, Underline,
-        at_rest_highlight_ranges, bind_keys, clamp_range, conflict_name, cycle_task_line,
-        estimate_block_height, highlight_runs, highlight_runs_reference, indent_line, line_region,
-        markdown, outdent_line, remap_offset, toggle_heading_line, toggle_line, unwrap,
+        AtRestDisplay, BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HEADING_STYLES,
+        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState,
+        Strikethrough, Surface, UNDERLINE, Underline, at_rest_highlight_ranges, bind_keys,
+        clamp_range, conflict_name, cycle_task_line, estimate_block_height, highlight_runs,
+        highlight_runs_reference, indent_line, line_region, markdown, outdent_line, remap_offset,
+        toggle_heading_line, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -1767,6 +2052,15 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext, dir: PathBuf) -> (WindowHandle<Root>, Entity<Pad>) {
+        open_size(cx, dir, 560., 420.)
+    }
+
+    fn open_size(
+        cx: &mut TestAppContext,
+        dir: PathBuf,
+        width: f32,
+        height: f32,
+    ) -> (WindowHandle<Root>, Entity<Pad>) {
         let store = Store::open(dir).unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1774,7 +2068,7 @@ mod tests {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds {
                     origin: Default::default(),
-                    size: size(px(560.), px(420.)),
+                    size: size(px(width), px(height)),
                 })),
                 focus: true,
                 ..Default::default()
@@ -2159,6 +2453,7 @@ mod tests {
         cx.run_until_parked();
 
         select(&pad, 4..8, cx);
+        click(window, "format-toggle", cx);
         click(window, "format-bold", cx);
 
         assert_eq!(value(&pad, cx), "buy **milk**");
@@ -2483,6 +2778,7 @@ mod tests {
         let (window, pad) = open(cx, dir.clone());
         cx.run_until_parked();
 
+        click(window, "format-toggle", cx);
         click(window, "format-checklist", cx);
 
         assert_eq!(value(&pad, cx), "- [ ] milk");
@@ -2530,7 +2826,7 @@ mod tests {
             .iter()
             .find(|(range, _)| range == &(1..5))
             .expect("the code run is present");
-        assert_eq!(code_run.1.background_color, Some(theme::rule()));
+        assert_eq!(code_run.1.background_color, Some(theme::code()));
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -2912,7 +3208,11 @@ mod tests {
         let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
         let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
 
-        assert_eq!(fade(0..1), Some(0.6), "the caret block's hash stays faded");
+        assert_eq!(
+            fade(0..1),
+            Some(0.0),
+            "the caret block's hash uses secondary ink"
+        );
         assert_eq!(
             fade(12..14),
             Some(1.0),
@@ -2930,11 +3230,11 @@ mod tests {
         let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
         let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
 
-        assert_eq!(fade(0..1), Some(0.6));
+        assert_eq!(fade(0..1), Some(0.0));
         assert_eq!(
             fade(8..14),
-            Some(0.6),
-            "a task marker stays faded but visible off the caret block"
+            Some(0.0),
+            "a task marker stays muted but visible off the caret block"
         );
         assert_ne!(
             fade(8..14),
@@ -2953,11 +3253,11 @@ mod tests {
         let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
 
         assert_eq!(fade(0..1), Some(1.0), "the untouched heading stays hidden");
-        assert_eq!(fade(12..14), Some(0.6), "the first touched paragraph shows");
-        assert_eq!(fade(21..23), Some(0.6), "the list block shows");
+        assert_eq!(fade(12..14), Some(0.0), "the first touched paragraph shows");
+        assert_eq!(fade(21..23), Some(0.0), "the list block shows");
         assert_eq!(
             fade(32..34),
-            Some(0.6),
+            Some(0.0),
             "the second touched paragraph shows"
         );
     }
@@ -2973,7 +3273,7 @@ mod tests {
         let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
         let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
 
-        assert_eq!(fade(4..6), Some(0.6), "the caret block's delimiter shows");
+        assert_eq!(fade(4..6), Some(0.0), "the caret block's delimiter shows");
         assert_eq!(fade(18..20), Some(1.0), "the other paragraph stays hidden");
     }
 
@@ -2987,8 +3287,8 @@ mod tests {
         assert_eq!(revealed, vec![0..source.len()], "one paragraph, one block");
         let runs = highlight_runs(source, &parsed, &(0..source.len()), &revealed);
         let fade = |range: Range<usize>| runs.iter().find(|(r, _)| r == &range).unwrap().1.fade_out;
-        assert_eq!(fade(4..6), Some(0.6));
-        assert_eq!(fade(17..19), Some(0.6), "the wrapped line is in the block");
+        assert_eq!(fade(4..6), Some(0.0));
+        assert_eq!(fade(17..19), Some(0.0), "the wrapped line is in the block");
     }
 
     #[gpui_kit::test]
@@ -3101,7 +3401,13 @@ mod tests {
             "the disk version is written beside the note"
         );
         pad.read_with(cx, |pad, _| {
-            assert!(pad.notice.is_some(), "the footer reports the conflict");
+            assert_eq!(
+                pad.footer_status(),
+                (
+                    "Outside version saved as new.conflict.md. Current text kept.".into(),
+                    false
+                )
+            );
         });
 
         fs::remove_dir_all(&dir).unwrap();
@@ -3154,6 +3460,10 @@ mod tests {
             "the restore takes a free name"
         );
         assert_eq!(value(&pad, cx), "new body\n");
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.footer_status()),
+            ("Restored new-2.md".into(), false)
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3554,25 +3864,277 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn the_rendered_heading_scale_is_modest() {
-        assert!(
-            AT_REST_HEADING_PX[0] > AT_REST_BODY_PX,
-            "H1 must read as bigger than body text"
+    fn probe_approved_heading_style_table() {
+        let expected = [
+            (28., 34., FontWeight::BOLD, false, 24., 12.),
+            (23., 29., FontWeight::BOLD, false, 20., 8.),
+            (20., 27., FontWeight::SEMIBOLD, false, 16., 8.),
+            (18., 26., FontWeight::SEMIBOLD, false, 16., 6.),
+            (16., 24., FontWeight::BOLD, false, 12., 6.),
+            (16., 24., FontWeight::SEMIBOLD, true, 12., 6.),
+        ];
+        for (i, (size, line, weight, italic, before, after)) in expected.into_iter().enumerate() {
+            let h = HEADING_STYLES[i];
+            assert_eq!(
+                (h.size, h.line, h.weight, h.italic, h.before, h.after),
+                (size, line, weight, italic, before, after)
+            );
+            let actual = super::at_rest_style(px(16.)).heading((i + 1) as u8);
+            assert_eq!(actual.text.font_weight, Some(weight));
+            assert_eq!(actual.text.font_size, Some(px(size).into()));
+            assert_eq!(actual.text.line_height, Some(px(line).into()));
+            assert_eq!(actual.margin.top, Some(px(before).into()));
+            assert_eq!(actual.padding.bottom, Some(px(after).into()));
+            assert_eq!(
+                actual.text.font_style,
+                if italic {
+                    Some(gpui_kit::FontStyle::Italic)
+                } else {
+                    None
+                }
+            );
+            let source = format!("{} Heading", "#".repeat(i + 1));
+            let runs = highlight_runs(&source, &markdown::parse(&source), &(0..source.len()), &[]);
+            let run = runs.last().unwrap();
+            assert_eq!(run.1.font_weight, Some(weight));
+            assert_eq!(
+                run.1.font_style,
+                if italic {
+                    Some(gpui_kit::FontStyle::Italic)
+                } else {
+                    None
+                }
+            );
+        }
+        assert_eq!(super::first_heading_space("# First"), 24.);
+        assert_eq!(super::first_heading_space("  \n# First"), 24.);
+        assert_eq!(super::first_heading_space("body\n# Later"), 0.);
+    }
+    #[gpui_kit::test]
+    fn probe_density_and_footer_stay_within_the_window(cx: &mut TestAppContext) {
+        for (width, height, padding, column) in [
+            (280., 160., 16., 248.),
+            (419., 420., 16., 387.),
+            (420., 420., 24., 372.),
+            (560., 420., 24., 512.),
+            (1000., 600., 24., 720.),
+        ] {
+            let dir = dir(&format!("density-{width}"));
+            write_note(&dir, "new.md", &"word ".repeat(800), 2_000);
+            let (window, _pad) = open_size(cx, dir.clone(), width, height);
+            cx.run_until_parked();
+            focus(window, cx);
+            draw(window, cx);
+            for at_rest in [false, true] {
+                if at_rest {
+                    blur(window, cx);
+                    draw(window, cx);
+                }
+                cx.update_window(window.into(), |_, window, _| {
+                    let text = window.find("text-column").bounds();
+                    let footer = window.find("footer").bounds();
+                    assert_eq!(text.size.width, px(column));
+                    assert_eq!(text.left(), px((width - column) / 2.));
+                    assert_eq!(text.top(), px(padding));
+                    assert_eq!(footer.size.height, px(36.));
+                    assert_eq!(footer.bottom(), px(height));
+                    assert!(text.bottom() <= footer.top());
+                })
+                .unwrap();
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn probe_formatting_is_on_request_and_reachable_by_keyboard(cx: &mut TestAppContext) {
+        let dir = dir("format-reachability");
+        write_note(&dir, "new.md", "buy milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        select(&pad, 4..8, cx);
+        draw(window, cx);
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(window.try_find("format-panel").is_none());
+        })
+        .unwrap();
+        press(window, "f6", cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(
+                pad.read(cx).format_focus.is_focused(window),
+                "F6 must focus Aa"
+            );
+        })
+        .unwrap();
+        press(window, "enter", cx);
+        assert!(pad.read_with(cx, |pad, _| pad.format_open));
+        assert_eq!(selected(&pad, cx), 4..8);
+        draw(window, cx);
+        for &(_, id, _, _) in &super::FORMATTING_TOOLS {
+            cx.update_window(window.into(), |_, window, _| {
+                assert!(window.try_find(id).is_some(), "{id} must be reachable");
+            })
+            .unwrap();
+        }
+        press(window, "tab", cx);
+        press(window, "enter", cx);
+        assert_eq!(value(&pad, cx), "buy **milk**");
+        assert_eq!(selected(&pad, cx), 6..10);
+        press(window, "escape", cx);
+        assert!(!pad.read_with(cx, |pad, _| pad.format_open));
+        assert_eq!(selected(&pad, cx), 6..10);
+        type_text(window, "eggs", cx);
+        assert_eq!(value(&pad, cx), "buy **eggs**");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn probe_footer_notices_outrank_routine_saves_and_clear_on_change(cx: &mut TestAppContext) {
+        let dir = dir("notice-priority");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        pad.update(cx, |pad, _| {
+            for state in [SaveState::Clean, SaveState::Pending, SaveState::Saved] {
+                pad.save_state = state;
+                pad.notice = Some("Restored new-2.md".into());
+                assert_eq!(pad.footer_status(), ("Restored new-2.md".into(), false));
+            }
+            pad.save_state = SaveState::Failed("disk full".into());
+            assert_eq!(pad.footer_status(), ("Not saved. disk full".into(), true));
+        });
+        type_text(window, "!", cx);
+        pad.read_with(cx, |pad, _| {
+            assert!(pad.notice.is_none());
+            assert_eq!(pad.footer_status(), ("Editing".into(), false));
+        });
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            pad.read_with(cx, |pad, _| pad.footer_status()),
+            ("Saved".into(), false)
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn probe_narrow_format_panel_and_conflict_notice_fit(cx: &mut TestAppContext) {
+        let dir = dir("narrow-panel-notice");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open_size(cx, dir.clone(), 280., 160.);
+        cx.run_until_parked();
+        click(window, "format-toggle", cx);
+        pad.update(cx, |pad, cx| {
+            pad.notice = Some("Outside version saved as a-very-long-conflict-filename.conflict.md. Current text kept.".into());
+            cx.notify();
+        });
+        draw(window, cx);
+        cx.update_window(window.into(), |_, window, _| {
+            let panel = window.find("format-panel").bounds();
+            let notice = window.find("footer-status").bounds();
+            let footer = window.find("footer").bounds();
+            assert!(panel.size.height <= px(64.));
+            assert!(notice.size.height <= px(64.));
+            assert!(notice.right() <= px(264.));
+            assert_eq!(footer.bottom(), px(160.));
+        })
+        .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn probe_explicit_heading_choices_preserve_lists() {
+        assert_eq!(super::set_heading_line("## Title", 6), "###### Title");
+        assert_eq!(super::set_heading_line("###### Title", 0), "Title");
+        assert_eq!(super::set_heading_line("- [ ] task", 2), "- [ ] task");
+    }
+
+    #[gpui_kit::test]
+    fn probe_long_tokens_wrap_on_both_surfaces(cx: &mut TestAppContext) {
+        let dir = dir("long-token-wrap");
+        let body = "a".repeat(500);
+        write_note(&dir, "new.md", &body, 2_000);
+        let (window, pad) = open_size(cx, dir.clone(), 280., 160.);
+        cx.run_until_parked();
+        focus(window, cx);
+        draw(window, cx);
+        pad.read_with(cx, |pad, cx| {
+            let editor = pad.editor.read(cx);
+            assert_eq!(editor.line_height(), Some(px(24.)));
+            // visible_row_range counts buffer lines, not wrapped fragments.
+            // An end caret on this single long line must scroll vertically.
+            assert!(
+                editor.scroll_offset().y < px(0.),
+                "a single long token must soft wrap"
+            );
+            assert_eq!(editor.scroll_offset().x, px(0.));
+        });
+        blur(window, cx);
+        draw(window, cx);
+        pad.read_with(cx, |pad, cx| {
+            let bounds = pad.at_rest.read(cx).bounds();
+            assert!(bounds.size.width <= px(248.));
+            assert!(
+                bounds.size.height > px(24.),
+                "rendered long tokens must wrap: {bounds:?}"
+            );
+        });
+        assert_eq!(at_rest_text(&pad, cx).trim(), body);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[gpui_kit::test]
+    fn probe_every_formatting_action_accepts_keyboard_activation(cx: &mut TestAppContext) {
+        let dir = dir("all-format-keys");
+        write_note(&dir, "new.md", "milk", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        press(window, "f6", cx);
         assert!(
-            AT_REST_HEADING_PX
-                .iter()
-                .all(|size| *size >= AT_REST_BODY_PX),
-            "no heading may render smaller than body text"
+            !pad.read_with(cx, |pad, _| pad.format_open),
+            "focus alone never opens formatting"
         );
+        press(window, "space", cx);
+        assert!(pad.read_with(cx, |pad, _| pad.format_open));
+        let expected = [
+            "**milk**",
+            "_milk_",
+            "<u>milk</u>",
+            "~~milk~~",
+            "==milk==",
+            "- milk",
+            "- [ ] milk",
+            "# milk",
+            "## milk",
+            "### milk",
+            "#### milk",
+            "##### milk",
+            "###### milk",
+            "milk",
+        ];
+        for (index, expected) in expected.into_iter().enumerate() {
+            let body = if index == 13 { "###### milk" } else { "milk" };
+            cx.update_window(window.into(), |_, window, cx| {
+                pad.update(cx, |pad, cx| {
+                    pad.editor.update(cx, |editor, cx| {
+                        editor.set_value(body, window, cx);
+                        editor.set_selected_range(0..body.len(), cx);
+                    });
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            press(window, "tab", cx);
+            press(window, "enter", cx);
+            assert_eq!(value(&pad, cx), expected, "formatting control {index}");
+        }
+        blur(window, cx);
+        // Activate first because the harness starts inactive.
+        focus(window, cx);
+        blur(window, cx);
         assert!(
-            AT_REST_HEADING_PX.windows(2).all(|pair| pair[0] >= pair[1]),
-            "the scale must not grow with the heading level"
+            !pad.read_with(cx, |pad, _| pad.format_open),
+            "blur closes formatting"
         );
-        assert!(
-            AT_REST_HEADING_PX[0] <= AT_REST_BODY_PX + 8.,
-            "the largest jump on the swap stays small"
-        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
