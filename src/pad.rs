@@ -7,7 +7,7 @@
 //! turns them into inline [`HighlightStyle`] runs. The note file stays plain
 //! Markdown, and the formatting bar writes the same markers the keys do.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ use gpui_kit::*;
 
 use crate::hide;
 use crate::markdown::{self, Mark, Parsed};
+use crate::napkin;
 use crate::store::{Note, Store, unused_path};
 use crate::theme;
 
@@ -46,6 +47,7 @@ actions!(
         Newer,
         Older,
         Quit,
+        RefreshAnswer,
         RestoreNote,
         Strikethrough,
         TrashNote,
@@ -135,9 +137,18 @@ const FORMATTING_TOOLS: [(&str, &str, &str, Format); 14] = [
 /// on the block the caret or selection touches. A tuple keeps [`Cell`] copyable.
 type SharedReveal = Rc<Cell<Option<(usize, usize)>>>;
 
+/// The napkin-math results for the current buffer, shared from the highlighter
+/// to [`Pad`].
+///
+/// The highlighter recomputes this on the same pass that re-parses the Markdown
+/// for styling, so no second scan of the document is added. `Pad` reads it while
+/// rendering to place one annotation after each arithmetic line.
+type SharedNapkin = Rc<RefCell<Vec<napkin::Answer>>>;
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Hide, Some(CONTEXT)),
+        KeyBinding::new("f5", RefreshAnswer, Some(CONTEXT)),
         KeyBinding::new("f6", FocusFormatting, Some(CONTEXT)),
         KeyBinding::new("ctrl-n", NewNote, None),
         KeyBinding::new("ctrl-pageup", Newer, None),
@@ -195,6 +206,13 @@ pub struct Pad {
     focused: bool,
     /// The editor selection, mirrored for the highlighter. See [`SharedReveal`].
     reveal: SharedReveal,
+    /// Napkin-math results for the current buffer, filled by the highlighter on
+    /// its rescan pass. See [`SharedNapkin`].
+    napkin: SharedNapkin,
+    /// Whether `F5` asked for the caret's own line to be evaluated now, on top
+    /// of the lines the caret has already left. Cleared as soon as the caret or
+    /// the text moves.
+    napkin_forced: bool,
     save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -205,6 +223,7 @@ impl Pad {
             store.create();
         }
         let reveal: SharedReveal = Rc::new(Cell::new(None));
+        let napkin: SharedNapkin = Rc::new(RefCell::new(Vec::new()));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .placeholder("Write a note…")
@@ -215,7 +234,10 @@ impl Pad {
                 .smart_indent(false)
                 .searchable(false)
                 .language("markdown");
-            state.set_highlighter_factory(markdown_highlighter_factory(reveal.clone()), cx);
+            state.set_highlighter_factory(
+                markdown_highlighter_factory(reveal.clone(), napkin.clone()),
+                cx,
+            );
             state
         });
         let subscriptions = vec![
@@ -244,6 +266,8 @@ impl Pad {
             at_rest_scroll: ScrollHandle::new(),
             focused: true,
             reveal,
+            napkin,
+            napkin_forced: false,
             save_task: None,
             _subscriptions: subscriptions,
         };
@@ -286,7 +310,12 @@ impl Pad {
     /// before the next draw, so the reveal follows the caret without polling.
     fn sync_reveal(&mut self, cx: &mut Context<Self>) {
         let selection = self.editor.read(cx).selected_range();
-        self.reveal.set(Some((selection.start, selection.end)));
+        let next = (selection.start, selection.end);
+        if self.reveal.get() != Some(next) {
+            // A deliberate `F5` only holds until the caret or selection moves.
+            self.napkin_forced = false;
+        }
+        self.reveal.set(Some(next));
     }
 
     /// Copy the editor buffer into the at-rest [`TextView`].
@@ -845,6 +874,60 @@ impl Pad {
         } else {
             Surface::AtRest
         }
+    }
+
+    /// The arithmetic annotations, one absolutely placed label after each
+    /// qualifying line.
+    ///
+    /// A line is skipped while the caret sits on it, so a half-typed expression
+    /// never shows a partial answer. `F5` lifts that rule for one look at the
+    /// line being edited (see [`Pad::napkin_forced`]). Each label is anchored at
+    /// the end of its line through the editor's own layout, and the answer is
+    /// drawn in muted marker ink with the value set apart in body ink. Nothing
+    /// here touches the buffer: the labels are elements, not text.
+    fn napkin_labels(&self, cx: &App) -> Vec<AnyElement> {
+        let answers = self.napkin.borrow();
+        if answers.is_empty() {
+            return Vec::new();
+        }
+        let editor = self.editor.read(cx);
+        // A missing reveal means no caret has been published yet; nothing is
+        // suppressed in that case, so treat it as an offset no line contains.
+        let caret = self.reveal.get().unwrap_or((usize::MAX, usize::MAX));
+        let mut labels = Vec::new();
+        for answer in answers.iter() {
+            let on_line = |offset: usize| offset >= answer.line.start && offset <= answer.line.end;
+            if !self.napkin_forced && (on_line(caret.0) || on_line(caret.1)) {
+                continue;
+            }
+            let Some(bounds) = editor.range_to_bounds(&(answer.end..answer.end)) else {
+                continue;
+            };
+            labels.push(
+                h_flex()
+                    .absolute()
+                    .left(bounds.origin.x + px(8.))
+                    .top(bounds.origin.y)
+                    .gap_1()
+                    .text_size(px(AT_REST_BODY_PX))
+                    .line_height(px(24.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::muted_ink())
+                            .child(if answer.approx { "≈" } else { "=" }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::ink())
+                            .font_weight(FontWeight::LIGHT)
+                            .child(answer.text.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        labels
     }
 
     /// A click in the at-rest view: place the editor caret where clicked, focus.
@@ -1500,9 +1583,15 @@ fn line_region(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The factory the editor calls to build the inline run highlighter.
-fn markdown_highlighter_factory(reveal: SharedReveal) -> InputHighlighterFactory {
+fn markdown_highlighter_factory(
+    reveal: SharedReveal,
+    napkin: SharedNapkin,
+) -> InputHighlighterFactory {
     Rc::new(move |_| {
-        Some(Box::new(MarkdownHighlighter::new(reveal.clone())) as Box<dyn InputHighlighter>)
+        Some(
+            Box::new(MarkdownHighlighter::new(reveal.clone(), napkin.clone()))
+                as Box<dyn InputHighlighter>,
+        )
     })
 }
 
@@ -1516,14 +1605,16 @@ struct MarkdownHighlighter {
     source: String,
     parsed: Parsed,
     reveal: SharedReveal,
+    napkin: SharedNapkin,
 }
 
 impl MarkdownHighlighter {
-    fn new(reveal: SharedReveal) -> Self {
+    fn new(reveal: SharedReveal, napkin: SharedNapkin) -> Self {
         Self {
             source: String::new(),
             parsed: Parsed::default(),
             reveal,
+            napkin,
         }
     }
 }
@@ -1543,6 +1634,9 @@ impl InputHighlighter for MarkdownHighlighter {
     ) {
         self.source = text.to_string();
         self.parsed = markdown::parse(&self.source);
+        // The rescan that styles the note also produces the napkin-math results,
+        // so typing pays for one pass over the document rather than two.
+        *self.napkin.borrow_mut() = napkin::answers(&self.source);
     }
 
     fn styles(
@@ -1841,6 +1935,13 @@ impl Render for Pad {
         let (status, failed) = self.footer_status();
         let padding = note_padding(window.viewport_size().width);
         let panel_height = window.viewport_size().height * 0.4;
+        // Only the editor surface shows napkin math; the rendered Markdown view
+        // is left exactly as it renders today.
+        let napkin_labels = if matches!(self.surface(), Surface::Editor) {
+            self.napkin_labels(cx)
+        } else {
+            Vec::new()
+        };
 
         v_flex()
             .size_full()
@@ -1878,6 +1979,10 @@ impl Render for Pad {
             .text_color(theme::ink())
             .font_weight(FontWeight::NORMAL)
             .on_action(cx.listener(|this, _: &Hide, window, cx| this.hide_pad(window, cx)))
+            .on_action(cx.listener(|this, _: &RefreshAnswer, _, cx| {
+                this.napkin_forced = true;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &FocusFormatting, window, cx| {
                 this.format_focus.focus(window, cx);
                 cx.notify();
@@ -1941,6 +2046,7 @@ impl Render for Pad {
                             }),
                     ),
             )
+            .children(napkin_labels)
             .when(self.format_open, |root| {
                 root.child(self.formatting_panel(panel_height, cx))
             })
@@ -2034,11 +2140,11 @@ mod tests {
 
     use super::{
         AtRestDisplay, BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HEADING_STYLES,
-        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, SAVE_DELAY, STRIKETHROUGH, SaveState,
-        Strikethrough, Surface, UNDERLINE, Underline, at_rest_highlight_ranges, bind_keys,
-        clamp_range, conflict_name, cycle_task_line, estimate_block_height, highlight_runs,
-        highlight_runs_reference, indent_line, line_region, markdown, outdent_line, remap_offset,
-        toggle_heading_line, toggle_line, unwrap,
+        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, RefreshAnswer, SAVE_DELAY,
+        STRIKETHROUGH, SaveState, Strikethrough, Surface, UNDERLINE, Underline,
+        at_rest_highlight_ranges, bind_keys, clamp_range, conflict_name, cycle_task_line,
+        estimate_block_height, highlight_runs, highlight_runs_reference, indent_line, line_region,
+        markdown, outdent_line, remap_offset, toggle_heading_line, toggle_line, unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -2209,6 +2315,95 @@ mod tests {
 
         let body = fs::read_to_string(dir.join("new.md")).unwrap();
         assert!(body.ends_with("hello"), "newest note body was {body:?}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_rescan_records_arithmetic_answers(cx: &mut TestAppContext) {
+        let dir = dir("napkin-scan");
+        write_note(&dir, "note.md", "", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+
+        type_text(window, "1200 * 3 + 40", cx);
+        cx.run_until_parked();
+
+        let answers = pad.read_with(cx, |pad, _| pad.napkin.borrow().clone());
+        assert_eq!(answers.len(), 1, "one arithmetic line was not scored");
+        assert_eq!(answers[0].text, "3,640");
+        assert_eq!(answers[0].end, "1200 * 3 + 40".len());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_saved_arithmetic_note_keeps_only_what_was_typed(cx: &mut TestAppContext) {
+        // The answer is a display, not content: after the real save path runs,
+        // the file is exactly the bytes that were typed.
+        let dir = dir("napkin-save");
+        write_note(&dir, "note.md", "", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+
+        type_text(window, "1200 * 3 + 40", cx);
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        let path = pad.read_with(cx, |pad, _| pad.store.notes[pad.current].path.clone());
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, "1200 * 3 + 40");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_left_behind_arithmetic_line_gets_one_annotation(cx: &mut TestAppContext) {
+        let dir = dir("napkin-label");
+        write_note(&dir, "note.md", "1200 * 3 + 40\nmeet at 3 pm\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        // The editor lays out on the first draw; the anchor is read from that
+        // layout, so a second draw proves a label can be placed at all.
+        draw(window, cx);
+        draw(window, cx);
+
+        let labels = pad.read_with(cx, |pad, cx| pad.napkin_labels(cx).len());
+        assert_eq!(labels, 1, "only the arithmetic line is annotated");
+
+        // The annotation is anchored to the end of the laid-out line, not to
+        // the window corner, so its reported position is a real caret point.
+        let anchor = pad.read_with(cx, |pad, cx| {
+            let end = pad.napkin.borrow()[0].end;
+            pad.editor.read(cx).range_to_bounds(&(end..end))
+        });
+        let anchor = anchor.expect("the line was laid out");
+        assert!(anchor.origin.x > px(0.), "anchor sits after the line");
+        assert!(anchor.origin.y >= px(0.));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn f5_shows_the_answer_for_the_line_being_edited(cx: &mut TestAppContext) {
+        let dir = dir("napkin-refresh");
+        write_note(&dir, "note.md", "", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+
+        type_text(window, "1 + 1", cx);
+        assert!(
+            !pad.read_with(cx, |pad, _| pad.napkin_forced),
+            "the caret's line is held back until asked for"
+        );
+
+        action(window, RefreshAnswer, cx);
+        assert!(
+            pad.read_with(cx, |pad, _| pad.napkin_forced),
+            "F5 asks for the current line"
+        );
+
+        press(window, "left", cx);
+        assert!(
+            !pad.read_with(cx, |pad, _| pad.napkin_forced),
+            "moving the caret ends the deliberate look"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }

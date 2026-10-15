@@ -3,6 +3,7 @@
 mod gpu;
 mod hide;
 mod markdown;
+mod napkin;
 mod pad;
 mod paths;
 mod store;

@@ -5,6 +5,9 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- A line that is just arithmetic, such as `1200 * 3 + 40`, shows its answer at
+  the end of the line while you edit. `F5` works out the line the caret is on.
+  The answer is a display only: the note file keeps exactly what you typed.
 - A hidden pad no longer keeps a 500 ms timer awake to blink a caret nobody can
   see. The blink stops when the pad is hidden.
 
