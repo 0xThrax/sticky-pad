@@ -6,12 +6,14 @@ first so we can agree on the approach.
 ## Build and test
 
 ```sh
-cargo test --locked
+just check
 cargo build --release --locked
-shellcheck bin/sticky-pad-toggle packaging/release-tarball.sh packaging/aur/update.sh
 ```
 
-CI runs the same tests and checks on every push to `main`. Pull request runs
+`just check` runs `cargo fmt`, `cargo clippy`, the tests, and `shellcheck`.
+The [justfile](justfile) lists each step.
+
+CI runs `just check` on every push to `main`. Pull request runs
 are off until GitHub Actions minutes are available again on this account
 (2026-11-01). Restore the `pull_request` triggers in both workflows then. The
 tests run without a display. The release build takes a few minutes because of fat LTO.
