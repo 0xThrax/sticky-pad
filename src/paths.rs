@@ -166,7 +166,8 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap_or(dir)).unwrap();
         fs::write(&path, body).unwrap();
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
     }
 
     #[test]
@@ -190,20 +191,14 @@ mod tests {
 
     #[test]
     fn default_is_sticky_pad_under_xdg_data_home() {
-        let dir = resolve_notes_dir(env(vec![
-            ("XDG_DATA_HOME", "/data"),
-            ("HOME", "/home/me"),
-        ]));
+        let dir = resolve_notes_dir(env(vec![("XDG_DATA_HOME", "/data"), ("HOME", "/home/me")]));
         assert_eq!(dir, PathBuf::from("/data/sticky-pad/notes"));
     }
 
     #[test]
     fn default_falls_back_to_local_share() {
         let dir = resolve_notes_dir(env(vec![("HOME", "/home/me")]));
-        assert_eq!(
-            dir,
-            PathBuf::from("/home/me/.local/share/sticky-pad/notes")
-        );
+        assert_eq!(dir, PathBuf::from("/home/me/.local/share/sticky-pad/notes"));
     }
 
     #[test]
@@ -214,10 +209,7 @@ mod tests {
             ("XDG_DATA_HOME", ""),
             ("HOME", "/home/me"),
         ]));
-        assert_eq!(
-            dir,
-            PathBuf::from("/home/me/.local/share/sticky-pad/notes")
-        );
+        assert_eq!(dir, PathBuf::from("/home/me/.local/share/sticky-pad/notes"));
     }
 
     #[test]
@@ -225,7 +217,10 @@ mod tests {
         let path = lock_path();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("sticky-pad"), "lock was {name}");
-        assert!(!name.contains("tack"), "the legacy lock name came back: {name}");
+        assert!(
+            !name.contains("tack"),
+            "the legacy lock name came back: {name}"
+        );
     }
 
     #[test]
@@ -239,8 +234,14 @@ mod tests {
         assert_eq!(migrate_notes(&legacy, &target).unwrap(), Migration::Moved);
 
         assert!(!legacy.exists());
-        assert!(!root.join("tack").exists(), "the empty tack dir should go too");
-        assert_eq!(fs::read_to_string(target.join("a.md")).unwrap(), "first body\n");
+        assert!(
+            !root.join("tack").exists(),
+            "the empty tack dir should go too"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("a.md")).unwrap(),
+            "first body\n"
+        );
         assert_eq!(
             fs::read_to_string(target.join("b.md")).unwrap(),
             "- **milk**\n"
@@ -298,10 +299,7 @@ mod tests {
         write_note(&legacy, ".trash/gone.md", "trashed body\n");
         fs::create_dir_all(&target).unwrap();
 
-        assert_eq!(
-            migrate_notes(&legacy, &target).unwrap(),
-            Migration::Copied
-        );
+        assert_eq!(migrate_notes(&legacy, &target).unwrap(), Migration::Copied);
 
         assert!(!legacy.exists());
         assert_eq!(
@@ -321,7 +319,11 @@ mod tests {
         let root = temp_dir("m5");
         let legacy = root.join("legacy");
         let target = root.join("copy");
-        write_note(&legacy, "utf8.md", "no heading yet\n==marked== <u>under</u>\n");
+        write_note(
+            &legacy,
+            "utf8.md",
+            "no heading yet\n==marked== <u>under</u>\n",
+        );
         write_note(&legacy, "empty.md", "");
         write_note(&legacy, "unicode.md", "cafe\u{e9} \u{2713}\n");
 

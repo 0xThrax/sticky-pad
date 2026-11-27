@@ -98,6 +98,7 @@ fn notes_dir() -> PathBuf {
 fn acquire_lock(path: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
