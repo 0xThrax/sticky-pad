@@ -12,12 +12,18 @@ No AI attribution in commits, pull requests, or comments: no `Co-authored-by` tr
 - Keep a pull request to one change. Split large work into a sequence of pull requests.
 - To update a branch, merge `main` into it. Do not force-push.
 - Pull requests are squash-merged. Write the title as the commit subject.
-- Run `just check` before you push. A hook runs it when you finish a turn.
+- The check gate runs `just check` when you finish a turn and before each push. It skips docs-only changes and code it already passed.
 - CI runs only `just check`. Add new checks to that command, not as new CI jobs.
 
 ## Writing
 
 Write docs, comments, commit messages, and PR text in Simplified Technical English at about 80% strictness. Use short sentences, the active voice, and one term for one thing. Technical names and code identifiers are permitted.
+
+## Coding standards
+
+Coding standards: CODING_STANDARDS.md. /code-review checks them.
+
+Design and brand (local sessions only): ~/Projects/dojo/memory/topics/design.md.
 
 ## Agent skills
 

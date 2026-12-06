@@ -17,7 +17,8 @@ fi
 # Commits made by any route are checked before they leave the machine.
 if printf '%s' "$cmd" | grep -Eq '(^|[;&| ])git push'; then
   cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
-  base=$(git merge-base HEAD origin/main 2>/dev/null) || exit 0
+  default=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+  base=$(git merge-base HEAD "$default" 2>/dev/null) || exit 0
   bad=$(git log --format='%h %s%n%b' "$base"..HEAD | grep -Eic "$pattern")
   if [ "$bad" -gt 0 ]; then
     echo "Blocked: commits on this branch have AI attribution trailers. Reword them (git rebase) and push again." >&2

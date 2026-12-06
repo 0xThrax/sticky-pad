@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# git pre-push hook: run the check gate before each push.
+# repo-rules installs it as .githooks/pre-push and sets core.hooksPath.
+# To skip it once: git push --no-verify
+exec "$(git rev-parse --show-toplevel)/.claude/hooks/check-gate.sh" pre-push

@@ -13,10 +13,9 @@ cargo build --release --locked
 `just check` runs `cargo fmt`, `cargo clippy`, the tests, and `shellcheck`.
 The [justfile](justfile) lists each step.
 
-CI runs `just check` on every push to `main`. Pull request runs
-are off until GitHub Actions minutes are available again on this account
-(2026-11-01). Restore the `pull_request` triggers in both workflows then. The
-tests run without a display. The release build takes a few minutes because of fat LTO.
+CI runs `just check` on each pull request and each push to `main`. A change to
+only Markdown files or `LICENSE` starts no run. The tests run without a display. The release build takes a
+few minutes because of fat LTO.
 
 Some behavior needs a real Hyprland session: showing, hiding, focus, and the
 at-rest view. [docs/manual-checks.md](docs/manual-checks.md) lists the checks
