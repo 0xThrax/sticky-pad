@@ -31,6 +31,11 @@ if [[ "$mode" == "stop" && ! -t 0 ]]; then
 fi
 
 cd "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || echo .)}" || exit 0
+# git sets GIT_DIR and similar variables for a hook. Clear them, so the gate
+# and the check find the repo from the folder. Otherwise a check that runs git
+# in a temp repo (a test) writes into this repo instead.
+# shellcheck disable=SC2046 # one variable name for each word
+unset $(git rev-parse --local-env-vars)
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
 # The default branch: origin/HEAD if set, else origin/main, else origin/master.
