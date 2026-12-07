@@ -134,9 +134,88 @@ once when you hide the pad, switch notes, or quit. Saves are atomic. A blank
 note is removed when you hide the pad or switch away from it.
 
 You can edit the files with any other program. When the pad is focused again,
-it reloads a changed note and picks up new `.md` files. If the pad and another
-program both changed the same note, the pad keeps its own text, writes the
-other version beside it as `<name>.conflict.md`, and says so in the footer.
+it reloads a changed note, picks up new `.md` files, and drops notes with text
+whose file is gone. The list is then newest first again, and the note you have open stays
+open. If the pad and another program both changed the same note, the pad keeps
+its own text, writes the other version beside it as `<name>.conflict.md`, and
+says so in the footer. If you had unsaved text in a note whose file is gone,
+the pad saves that text again and says so.
+
+## Sync between machines
+
+Sticky Pad has no sync of its own. To have the same notes on two machines, sync
+the notes directory with [Syncthing](https://syncthing.net/). Syncthing copies
+the files directly between your machines, so no server or cloud holds your
+notes. [ADR 0001](docs/adr/0001-sync-outside-the-pad.md) says why.
+
+Sync works for a handoff: you write on one machine, and the other machine has
+the notes a few seconds after both are on. It is not live co-editing. Syncthing
+copies files only while both machines are on at the same time.
+
+### Set up Syncthing
+
+Do these steps on each machine. Back up the notes directory first: the first
+sync merges the notes of both machines into one list.
+
+1. Install Syncthing and start it as a user service:
+
+   ```sh
+   sudo pacman -S syncthing
+   systemctl --user enable --now syncthing.service
+   ```
+
+2. Open the Syncthing ports in the firewall. Omarchy turns on `ufw`, which
+   blocks them. Port 22000 carries the sync, and port 21027 finds the other
+   machine on your network:
+
+   ```sh
+   sudo ufw allow 22000/tcp
+   sudo ufw allow 22000/udp
+   sudo ufw allow 21027/udp
+   ```
+
+3. Open the Syncthing web UI at <http://127.0.0.1:8384>.
+4. Optional, to keep all traffic between your own machines: in **Actions >
+   Settings > Connections**, turn off **Global Discovery**, **Enable
+   Relaying**, and **Enable NAT traversal**. Keep **Local Discovery** on.
+5. In **Add Remote Device**, enter the other machine's device ID. It is in
+   **Actions > Show ID** on that machine. With step 4 done, set **Addresses**
+   on the **Advanced** tab, for example
+   `tcp://192.0.2.10:22000, tcp://desktop:22000`. The second address is the
+   machine's VPN host name, so the machines also connect away from home.
+6. In **Add Folder**, set:
+   - **Folder ID**: `sticky-pad-notes`, the same on both machines.
+   - **Folder Path**: `~/.local/share/sticky-pad/notes`, or your
+     `STICKY_PAD_DIR`.
+   - **Sharing**: tick the other machine.
+   - **Ignore Patterns**: the line below. It skips the pad's temporary save
+     files.
+
+     ```text
+     .*.tmp
+     ```
+
+Sync the whole directory, `.trash/` included. A note you trash on one machine
+then moves to the trash on the other machine too.
+
+Optional: in the folder's **File Versioning** tab, choose **Trash Can File
+Versioning**. Syncthing then keeps a copy of each file that sync changes or
+deletes.
+
+### What the pad does with sync
+
+- **A note from the other machine** shows up when the pad appears, in its place
+  by date. `Ctrl+PageUp` reaches it.
+- **A note trashed or deleted on the other machine** leaves the list. If you
+  had unsaved text in it, the pad saves that text again.
+- **A note changed on both machines before they synced** gives a Syncthing
+  conflict file, `<name>.sync-conflict-<date>-<time>-<id>.md`. The pad does
+  not list it as a note. The footer names it once, the first time the pad
+  finds it. Merge the two versions by hand, then delete the conflict file.
+
+The order of the list comes from each file's modified time, set by the clock of
+the machine that wrote it. Keep the clocks of both machines in sync. Omarchy
+does this by default.
 
 ## Configuration
 
@@ -206,8 +285,9 @@ give different numbers.
 - **Focus after `SUPER+N` depends on xdg-activation.** If keystrokes do not
   reach the pad after it appears, add
   `hl.config({ misc = { focus_on_activate = true } })` to your Hyprland config.
-- **One pad.** There is one window, no search, and no sync. The notes are files,
-  so you can sync them with any tool you already use.
+- **One pad.** There is one window and no search.
+- **Sync is not built in.** Sync goes through Syncthing, so it needs both
+  machines on at the same time. See [Sync between machines](#sync-between-machines).
 
 ## Upgrading from Tack
 
