@@ -16,6 +16,9 @@ written only in `Cargo.toml`, and a release tag must match it.
   another machine, leaves the list when the pad appears. It no longer comes
   back on the next save. If you had unsaved text in it, the pad saves that text
   again and says so in the footer.
+- When the pad appears, the note list is newest first again. A note added or
+  changed outside the pad, for example by sync, takes its place by date
+  instead of going to the end. The note you have open stays open.
 
 ## 0.1.0
 

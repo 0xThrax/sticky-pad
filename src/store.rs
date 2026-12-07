@@ -78,13 +78,12 @@ impl Store {
     /// Re-read the directory for edits made outside the pad.
     ///
     /// Every known note whose file mtime moved is re-read, and the store's
-    /// copy is updated. Unknown `*.md` files are added. The pad keeps the
-    /// visible note's index either way: added files go to the end rather than
-    /// the newest-first front, because the order already only holds at open
-    /// and moving a note under the caret would be worse. Conflict copies are
-    /// skipped, so they never become notes. A sync conflict copy is reported
-    /// once per run of the pad, the first time a refresh finds it. A note with
-    /// text whose file is gone is reported as deleted, but stays in the list.
+    /// copy is updated. Unknown `*.md` files are added at the end, so the
+    /// indexes in [`Changes`] stay valid. The caller sorts afterwards with
+    /// [`Store::sort_newest_first`]. Conflict copies are skipped, so they
+    /// never become notes. A sync conflict copy is reported once per run of
+    /// the pad, the first time a refresh finds it. A note with text whose file
+    /// is gone is reported as deleted, but stays in the list.
     pub fn refresh(&mut self) -> Changes {
         let mut changes = Changes::default();
 
@@ -185,6 +184,16 @@ impl Store {
         // the pad's own save back as an outside change.
         note.modified = file_mtime(&note.path, SystemTime::now());
         Ok(())
+    }
+
+    /// Sort the notes newest first by mtime, and return the new index of the
+    /// note that was at `keep`, so the pad can keep it open.
+    pub fn sort_newest_first(&mut self, keep: usize) -> usize {
+        let Some(path) = self.notes.get(keep).map(|n| n.path.clone()) else {
+            return 0;
+        };
+        self.notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
+        self.notes.iter().position(|n| n.path == path).unwrap_or(0)
     }
 
     /// Drop note `ix` from the list without touching the disk. For a note
@@ -598,6 +607,33 @@ mod tests {
 
         let changes = store.refresh();
         assert!(changes.deleted.is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sort_newest_first_orders_by_mtime_and_follows_the_kept_note() {
+        let dir = temp_dir("t14");
+        fs::write(dir.join("old.md"), "old\n").unwrap();
+        set_mtime(&dir.join("old.md"), 1_000);
+        fs::write(dir.join("new.md"), "new\n").unwrap();
+        set_mtime(&dir.join("new.md"), 2_000);
+        let mut store = Store::open(dir.clone()).unwrap();
+        assert!(store.notes[0].path.ends_with("new.md"));
+
+        fs::write(dir.join("synced.md"), "synced\n").unwrap();
+        set_mtime(&dir.join("synced.md"), 3_000);
+        store.refresh();
+        assert!(store.notes[2].path.ends_with("synced.md"));
+
+        let kept = store.sort_newest_first(0);
+        let names: Vec<_> = store
+            .notes
+            .iter()
+            .map(|n| n.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, ["synced.md", "new.md", "old.md"]);
+        assert_eq!(kept, 1, "the kept note's new index is returned");
 
         fs::remove_dir_all(&dir).unwrap();
     }

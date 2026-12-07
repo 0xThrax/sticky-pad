@@ -416,7 +416,8 @@ impl Pad {
     /// A changed file with no pad edit reloads. A changed file with an unsaved
     /// pad edit keeps the pad's text and copies the disk version to
     /// `<name>.conflict.md`. New files join the list. Notes deleted on disk
-    /// leave it. A new sync conflict copy is named in the footer.
+    /// leave it. The list is then sorted newest first, and the open note stays
+    /// open. A new sync conflict copy is named in the footer.
     fn pick_up_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before = self
             .store
@@ -438,6 +439,9 @@ impl Pad {
             }
         }
         self.drop_deleted(&changes.deleted, pad_changed, &editor_text, window, cx);
+        // New and changed notes take their mtime place. The open note moves
+        // with the sort, so the editor keeps showing it.
+        self.current = self.store.sort_newest_first(self.current);
         // After the loop, so the pad's own conflict notice cannot hide a sync
         // conflict copy, which is reported only once.
         match (changes.sync_conflicts.as_slice(), wrote_own_copy) {
@@ -3897,6 +3901,74 @@ mod tests {
                 ("Deleted elsewhere. Current text saved again.".into(), false)
             );
         });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_synced_note_takes_its_mtime_place_and_the_open_note_stays(cx: &mut TestAppContext) {
+        let dir = dir("t-refresh-order");
+        write_note(&dir, "old.md", "old body", 1_000);
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        assert_eq!(value(&pad, cx), "new body");
+
+        write_note(&dir, "synced.md", "synced body", 3_000);
+        pick_up(&pad, window, cx);
+        assert_eq!(value(&pad, cx), "new body", "the open note stays open");
+
+        press(window, "ctrl-pageup", cx);
+        assert_eq!(value(&pad, cx), "synced body", "the newest note is first");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_save_after_the_sort_goes_to_the_open_note(cx: &mut TestAppContext) {
+        let dir = dir("t-refresh-order-save");
+        write_note(&dir, "old.md", "old body", 1_000);
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // The synced note takes index 0, which the open note held before.
+        write_note(&dir, "synced.md", "synced body", 3_000);
+        pick_up(&pad, window, cx);
+        type_text(window, "!", cx);
+        press(window, "escape", cx);
+        cx.run_until_parked();
+
+        assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "new body!");
+        assert_eq!(
+            fs::read_to_string(dir.join("synced.md")).unwrap(),
+            "synced body"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_note_changed_elsewhere_moves_to_its_mtime_place(cx: &mut TestAppContext) {
+        let dir = dir("t-refresh-order-changed");
+        write_note(&dir, "old.md", "old body", 1_000);
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        write_note(&dir, "old.md", "old body, edited", 3_000);
+        pick_up(&pad, window, cx);
+        assert_eq!(value(&pad, cx), "new body", "the open note stays open");
+
+        press(window, "ctrl-pageup", cx);
+        assert_eq!(
+            value(&pad, cx),
+            "old body, edited",
+            "the edited note is first"
+        );
+        press(window, "ctrl-pagedown", cx);
+        press(window, "ctrl-pagedown", cx);
+        assert_eq!(value(&pad, cx), "new body", "nothing is left below");
 
         fs::remove_dir_all(&dir).unwrap();
     }
