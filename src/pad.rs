@@ -415,7 +415,8 @@ impl Pad {
     ///
     /// A changed file with no pad edit reloads. A changed file with an unsaved
     /// pad edit keeps the pad's text and copies the disk version to
-    /// `<name>.conflict.md`. New files join the list.
+    /// `<name>.conflict.md`. New files join the list. A new sync conflict copy
+    /// is named in the footer.
     fn pick_up_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before = self
             .store
@@ -424,30 +425,48 @@ impl Pad {
             .map(|note| note.body.clone());
         let editor_text = self.editor.read(cx).value().to_string();
         let changes = self.store.refresh();
-        if changes.modified.is_empty() {
-            return;
-        }
+        let mut wrote_own_copy = false;
         for (ix, disk_body) in changes.modified {
             if ix != self.current {
                 continue;
             }
             let pad_changed = before.as_deref() != Some(editor_text.as_str());
             if pad_changed {
-                self.write_conflict(ix, &disk_body, cx);
+                wrote_own_copy = self.write_conflict(ix, &disk_body, cx);
             } else {
                 self.load(ix, window, cx);
             }
         }
+        // After the loop, so the pad's own conflict notice cannot hide a sync
+        // conflict copy, which is reported only once.
+        match (changes.sync_conflicts.as_slice(), wrote_own_copy) {
+            ([], _) => {}
+            ([name], false) => self.notice = Some(format!("Sync conflict saved as {name}.")),
+            (names, false) => {
+                self.notice = Some(format!(
+                    "{} sync conflicts saved beside notes.",
+                    names.len()
+                ))
+            }
+            (names, true) => {
+                self.notice = Some(format!(
+                    "{} conflict copies saved beside notes. Current text kept.",
+                    names.len() + 1
+                ))
+            }
+        }
+        cx.notify();
     }
 
     /// Save the disk version of a note the pad also changed to a conflict file.
-    fn write_conflict(&mut self, ix: usize, disk_body: &str, cx: &mut Context<Self>) {
+    /// Returns whether the copy was written.
+    fn write_conflict(&mut self, ix: usize, disk_body: &str, cx: &mut Context<Self>) -> bool {
         let Some(name) = self.store.notes[ix]
             .path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
         else {
-            return;
+            return false;
         };
         let target = unused_path(&self.store.dir, &conflict_name(&name));
         let saved = match fs::write(&target, disk_body) {
@@ -458,13 +477,14 @@ impl Pad {
             Err(err) => {
                 self.save_state = SaveState::Failed(err.to_string());
                 cx.notify();
-                return;
+                return false;
             }
         };
         self.notice = Some(format!(
             "Outside version saved as {saved}. Current text kept."
         ));
         cx.notify();
+        true
     }
 
     fn on_editor_event(
@@ -3609,6 +3629,116 @@ mod tests {
                 pad.footer_status(),
                 (
                     "Outside version saved as new.conflict.md. Current text kept.".into(),
+                    false
+                )
+            );
+        });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_conflict_copy_is_named_in_the_footer_not_listed(cx: &mut TestAppContext) {
+        let dir = dir("t-sync-conflict");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        let copy = "new.sync-conflict-20261207-183012-ABCDEF1.md";
+        write_note(&dir, copy, "other machine", 3_000);
+        pick_up(&pad, window, cx);
+
+        assert_eq!(count(&pad, cx), 1, "the copy does not join the list");
+        assert_eq!(value(&pad, cx), "body", "the visible note does not change");
+        pad.read_with(cx, |pad, _| {
+            assert_eq!(
+                pad.footer_status(),
+                (format!("Sync conflict saved as {copy}."), false)
+            );
+        });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_conflict_notice_survives_a_reload_of_the_note(cx: &mut TestAppContext) {
+        let dir = dir("t-sync-conflict-reload");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        // Syncthing replaces the note and keeps the other version beside it.
+        let copy = "new.sync-conflict-20261207-183012-ABCDEF1.md";
+        write_note(&dir, "new.md", "winner", 3_000);
+        write_note(&dir, copy, "loser", 3_000);
+        pick_up(&pad, window, cx);
+        cx.run_until_parked();
+
+        assert_eq!(value(&pad, cx), "winner", "the note reloads");
+        pad.read_with(cx, |pad, _| {
+            assert_eq!(
+                pad.footer_status(),
+                (format!("Sync conflict saved as {copy}."), false)
+            );
+        });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn several_sync_conflicts_are_counted_in_the_footer(cx: &mut TestAppContext) {
+        let dir = dir("t-sync-conflict-many");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        write_note(
+            &dir,
+            "a.sync-conflict-20261207-183012-ABCDEF1.md",
+            "a",
+            3_000,
+        );
+        write_note(
+            &dir,
+            "b.sync-conflict-20261207-183013-ABCDEF1.md",
+            "b",
+            3_000,
+        );
+        pick_up(&pad, window, cx);
+
+        pad.read_with(cx, |pad, _| {
+            assert_eq!(
+                pad.footer_status(),
+                ("2 sync conflicts saved beside notes.".into(), false)
+            );
+        });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_conflict_is_counted_with_the_pads_own_conflict_copy(cx: &mut TestAppContext) {
+        let dir = dir("t-sync-conflict-own");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        type_text(window, "!", cx);
+        write_note(&dir, "new.md", "winner", 3_000);
+        write_note(
+            &dir,
+            "new.sync-conflict-20261207-183012-ABCDEF1.md",
+            "loser",
+            3_000,
+        );
+        pick_up(&pad, window, cx);
+
+        assert_eq!(value(&pad, cx), "body!", "the pad keeps its own text");
+        pad.read_with(cx, |pad, _| {
+            assert_eq!(
+                pad.footer_status(),
+                (
+                    "2 conflict copies saved beside notes. Current text kept.".into(),
                     false
                 )
             );

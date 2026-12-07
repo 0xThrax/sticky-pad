@@ -3,6 +3,7 @@
 //! There is no index file and no database. Order is file mtime, newest first.
 //! Saves are atomic: write a hidden `.name.tmp`, then rename over the note.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ pub struct Note {
 pub struct Store {
     pub dir: PathBuf,
     pub notes: Vec<Note>,
+    /// Sync conflict copies that a [`Store::refresh`] already reported.
+    reported_sync_conflicts: HashSet<String>,
 }
 
 /// What one [`Store::refresh`] found by comparing the directory with the notes
@@ -29,6 +32,9 @@ pub struct Changes {
     /// File names of `*.md` files that were not loaded before, in the order
     /// they were found.
     pub added: Vec<String>,
+    /// File names of sync conflict copies not reported before, in the order
+    /// they were found.
+    pub sync_conflicts: Vec<String>,
 }
 
 impl Store {
@@ -58,7 +64,11 @@ impl Store {
             }
         }
         notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
-        Ok(Self { dir, notes })
+        Ok(Self {
+            dir,
+            notes,
+            reported_sync_conflicts: HashSet::new(),
+        })
     }
 
     /// Re-read the directory for edits made outside the pad.
@@ -67,8 +77,9 @@ impl Store {
     /// copy is updated. Unknown `*.md` files are added. The pad keeps the
     /// visible note's index either way: added files go to the end rather than
     /// the newest-first front, because the order already only holds at open
-    /// and moving a note under the caret would be worse. Conflict copies the
-    /// pad itself wrote are skipped, so they never become notes.
+    /// and moving a note under the caret would be worse. Conflict copies are
+    /// skipped, so they never become notes. A sync conflict copy is reported
+    /// once per run of the pad, the first time a refresh finds it.
     pub fn refresh(&mut self) -> Changes {
         let mut changes = Changes::default();
 
@@ -76,6 +87,12 @@ impl Store {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
+                if !name.starts_with('.')
+                    && is_sync_conflict_name(&name)
+                    && self.reported_sync_conflicts.insert(name.to_string())
+                {
+                    changes.sync_conflicts.push(name.to_string());
+                }
                 if name.starts_with('.') || is_conflict_name(&name) {
                     continue;
                 }
@@ -218,9 +235,16 @@ impl Store {
     }
 }
 
-/// Whether `name` is a conflict copy the pad wrote beside a note.
+/// Whether `name` is a conflict copy beside a note: one the pad wrote, or one
+/// Syncthing wrote.
 fn is_conflict_name(name: &str) -> bool {
-    name.ends_with(".conflict.md")
+    name.ends_with(".conflict.md") || is_sync_conflict_name(name)
+}
+
+/// Whether `name` is a Syncthing conflict copy:
+/// `<stem>.sync-conflict-<date>-<time>-<device>.md`.
+fn is_sync_conflict_name(name: &str) -> bool {
+    name.ends_with(".md") && name.contains(".sync-conflict-")
 }
 
 /// The file's own modified time, or `fallback` when it cannot be read.
@@ -496,5 +520,46 @@ mod tests {
         assert!(Store::open(dir.clone()).unwrap().notes.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_conflict_copies_are_not_notes_and_are_reported_once() {
+        let dir = temp_dir("t11");
+        let name = "20261207-101500.sync-conflict-20261207-183012-ABCDEF1.md";
+        fs::write(dir.join(name), "other machine\n").unwrap();
+
+        let mut store = Store::open(dir.clone()).unwrap();
+        assert!(store.notes.is_empty(), "open skips a sync conflict copy");
+
+        let changes = store.refresh();
+        assert!(changes.added.is_empty());
+        assert!(store.notes.is_empty());
+        assert_eq!(changes.sync_conflicts, vec![name.to_string()]);
+
+        fs::write(
+            dir.join(".hidden.sync-conflict-20261207-183012-ABCDEF1.md"),
+            "hidden\n",
+        )
+        .unwrap();
+        let again = store.refresh();
+        assert!(
+            again.sync_conflicts.is_empty(),
+            "a copy already reported, or a hidden one, is not reported"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn is_conflict_name_matches_both_kinds_of_copy() {
+        assert!(is_conflict_name("new.conflict.md"));
+        assert!(is_conflict_name(
+            "new.sync-conflict-20261207-183012-ABCDEF1.md"
+        ));
+        assert!(!is_conflict_name("new.md"));
+        assert!(!is_conflict_name("sync-conflict-notes.md"));
+        assert!(!is_conflict_name(
+            "new.sync-conflict-20261207-183012-ABCDEF1.txt"
+        ));
     }
 }

@@ -10,6 +10,8 @@ written only in `Cargo.toml`, and a release tag must match it.
   The answer is a display only: the note file keeps exactly what you typed.
 - A hidden pad no longer keeps a 500 ms timer awake to blink a caret nobody can
   see. The blink stops when the pad is hidden.
+- Syncthing conflict files (`<name>.sync-conflict-<date>-<time>-<id>.md`) no
+  longer show as notes. The footer names a new one when the pad appears.
 
 ## 0.1.0
 
