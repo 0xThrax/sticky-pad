@@ -35,6 +35,10 @@ pub struct Changes {
     /// File names of sync conflict copies not reported before, in the order
     /// they were found.
     pub sync_conflicts: Vec<String>,
+    /// Indexes into notes, ascending, of notes whose file is gone. Something
+    /// outside the pad deleted them, for example Sync from another machine.
+    /// The store still holds them, so the pad decides what to do.
+    pub deleted: Vec<usize>,
 }
 
 impl Store {
@@ -79,7 +83,8 @@ impl Store {
     /// the newest-first front, because the order already only holds at open
     /// and moving a note under the caret would be worse. Conflict copies are
     /// skipped, so they never become notes. A sync conflict copy is reported
-    /// once per run of the pad, the first time a refresh finds it.
+    /// once per run of the pad, the first time a refresh finds it. A note with
+    /// text whose file is gone is reported as deleted, but stays in the list.
     pub fn refresh(&mut self) -> Changes {
         let mut changes = Changes::default();
 
@@ -118,6 +123,11 @@ impl Store {
 
         for (ix, note) in self.notes.iter_mut().enumerate() {
             let Ok(modified) = fs::metadata(&note.path).and_then(|m| m.modified()) else {
+                // A new note has no file until its first non-blank save, so a
+                // missing file only means a deletion when the note has text.
+                if !note.body.trim().is_empty() && !note.path.exists() {
+                    changes.deleted.push(ix);
+                }
                 continue;
             };
             if modified == note.modified {
@@ -175,6 +185,12 @@ impl Store {
         // the pad's own save back as an outside change.
         note.modified = file_mtime(&note.path, SystemTime::now());
         Ok(())
+    }
+
+    /// Drop note `ix` from the list without touching the disk. For a note
+    /// whose file something outside the pad already deleted.
+    pub fn forget(&mut self, ix: usize) {
+        self.notes.remove(ix);
     }
 
     /// Remove a blank note and its file. Returns whether it was removed.
@@ -546,6 +562,42 @@ mod tests {
             again.sync_conflicts.is_empty(),
             "a copy already reported, or a hidden one, is not reported"
         );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_reports_a_note_whose_file_was_deleted() {
+        let dir = temp_dir("t12");
+        fs::write(dir.join("a.md"), "a\n").unwrap();
+        fs::write(dir.join("b.md"), "b\n").unwrap();
+        let mut store = Store::open(dir.clone()).unwrap();
+        let gone = store
+            .notes
+            .iter()
+            .position(|n| n.path.ends_with("b.md"))
+            .unwrap();
+
+        fs::remove_file(dir.join("b.md")).unwrap();
+        let changes = store.refresh();
+        assert_eq!(changes.deleted, vec![gone]);
+        assert_eq!(store.notes.len(), 2, "refresh leaves the drop to the pad");
+
+        store.forget(gone);
+        assert_eq!(store.notes.len(), 1);
+        assert!(store.notes[0].path.ends_with("a.md"));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_does_not_report_a_new_note_that_has_no_file_yet() {
+        let dir = temp_dir("t13");
+        let mut store = Store::open(dir.clone()).unwrap();
+        store.create();
+
+        let changes = store.refresh();
+        assert!(changes.deleted.is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }

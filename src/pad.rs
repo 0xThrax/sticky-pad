@@ -415,8 +415,8 @@ impl Pad {
     ///
     /// A changed file with no pad edit reloads. A changed file with an unsaved
     /// pad edit keeps the pad's text and copies the disk version to
-    /// `<name>.conflict.md`. New files join the list. A new sync conflict copy
-    /// is named in the footer.
+    /// `<name>.conflict.md`. New files join the list. Notes deleted on disk
+    /// leave it. A new sync conflict copy is named in the footer.
     fn pick_up_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let before = self
             .store
@@ -425,18 +425,19 @@ impl Pad {
             .map(|note| note.body.clone());
         let editor_text = self.editor.read(cx).value().to_string();
         let changes = self.store.refresh();
+        let pad_changed = before.as_deref() != Some(editor_text.as_str());
         let mut wrote_own_copy = false;
         for (ix, disk_body) in changes.modified {
             if ix != self.current {
                 continue;
             }
-            let pad_changed = before.as_deref() != Some(editor_text.as_str());
             if pad_changed {
                 wrote_own_copy = self.write_conflict(ix, &disk_body, cx);
             } else {
                 self.load(ix, window, cx);
             }
         }
+        self.drop_deleted(&changes.deleted, pad_changed, &editor_text, window, cx);
         // After the loop, so the pad's own conflict notice cannot hide a sync
         // conflict copy, which is reported only once.
         match (changes.sync_conflicts.as_slice(), wrote_own_copy) {
@@ -456,6 +457,48 @@ impl Pad {
             }
         }
         cx.notify();
+    }
+
+    /// Drop notes whose file something outside the pad deleted, so a later
+    /// save cannot bring them back. The open note with an unsaved edit is the
+    /// exception: its text is saved again, because the pad never loses typing.
+    fn drop_deleted(
+        &mut self,
+        deleted: &[usize],
+        pad_changed: bool,
+        editor_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut open_dropped = false;
+        for &ix in deleted.iter().rev() {
+            if ix == self.current && pad_changed {
+                // The store's copy differs from the editor, so this writes.
+                match self.store.save(ix, editor_text) {
+                    Ok(()) => {
+                        self.notice = Some("Deleted elsewhere. Current text saved again.".into())
+                    }
+                    Err(err) => self.save_state = SaveState::Failed(err.to_string()),
+                }
+                continue;
+            }
+            self.store.forget(ix);
+            if ix < self.current {
+                self.current -= 1;
+            } else if ix == self.current {
+                open_dropped = true;
+            }
+        }
+        if self.store.notes.is_empty() {
+            self.store.create();
+            self.current = 0;
+            open_dropped = true;
+        }
+        if open_dropped {
+            self.save_task = None;
+            let ix = self.current.min(self.store.notes.len() - 1);
+            self.load(ix, window, cx);
+        }
     }
 
     /// Save the disk version of a note the pad also changed to a conflict file.
@@ -3741,6 +3784,117 @@ mod tests {
                     "2 conflict copies saved beside notes. Current text kept.".into(),
                     false
                 )
+            );
+        });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_note_deleted_elsewhere_leaves_the_list(cx: &mut TestAppContext) {
+        let dir = dir("t-deleted-other");
+        write_note(&dir, "old.md", "old body", 1_000);
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        fs::remove_file(dir.join("old.md")).unwrap();
+        pick_up(&pad, window, cx);
+
+        assert_eq!(count(&pad, cx), 1, "the deleted note leaves the list");
+        assert_eq!(value(&pad, cx), "new body", "the open note stays open");
+        assert!(!dir.join("old.md").exists(), "the note does not come back");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_note_deleted_above_the_open_note_keeps_the_open_note(cx: &mut TestAppContext) {
+        let dir = dir("t-deleted-above");
+        write_note(&dir, "old.md", "old body", 1_000);
+        write_note(&dir, "mid.md", "mid body", 1_500);
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        press(window, "ctrl-pagedown", cx);
+        assert_eq!(value(&pad, cx), "mid body");
+
+        fs::remove_file(dir.join("new.md")).unwrap();
+        pick_up(&pad, window, cx);
+        assert_eq!(count(&pad, cx), 2);
+        assert_eq!(value(&pad, cx), "mid body", "the open note stays open");
+
+        // A save after the shift goes to the open note, not a neighbour.
+        type_text(window, "!", cx);
+        press(window, "escape", cx);
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(dir.join("mid.md")).unwrap(), "mid body!");
+        assert_eq!(fs::read_to_string(dir.join("old.md")).unwrap(), "old body");
+        assert!(
+            !dir.join("new.md").exists(),
+            "the deleted note does not come back"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_open_note_deleted_elsewhere_shows_the_next_note(cx: &mut TestAppContext) {
+        let dir = dir("t-deleted-open");
+        write_note(&dir, "old.md", "old body", 1_000);
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        assert_eq!(value(&pad, cx), "new body");
+
+        fs::remove_file(dir.join("new.md")).unwrap();
+        pick_up(&pad, window, cx);
+
+        assert_eq!(count(&pad, cx), 1);
+        assert_eq!(value(&pad, cx), "old body", "the next note opens");
+        assert!(!dir.join("new.md").exists(), "the note does not come back");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_only_note_deleted_elsewhere_leaves_a_blank_note(cx: &mut TestAppContext) {
+        let dir = dir("t-deleted-only");
+        write_note(&dir, "new.md", "new body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        fs::remove_file(dir.join("new.md")).unwrap();
+        pick_up(&pad, window, cx);
+
+        assert_eq!(count(&pad, cx), 1);
+        assert_eq!(value(&pad, cx), "", "a blank note takes its place");
+        assert!(!dir.join("new.md").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_unsaved_edit_to_a_note_deleted_elsewhere_is_saved_again(cx: &mut TestAppContext) {
+        let dir = dir("t-deleted-edit");
+        write_note(&dir, "new.md", "body", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        type_text(window, "!", cx);
+        fs::remove_file(dir.join("new.md")).unwrap();
+        pick_up(&pad, window, cx);
+
+        assert_eq!(value(&pad, cx), "body!", "the pad keeps its own text");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "body!",
+            "the text is saved again under the same name"
+        );
+        pad.read_with(cx, |pad, _| {
+            assert_eq!(
+                pad.footer_status(),
+                ("Deleted elsewhere. Current text saved again.".into(), false)
             );
         });
 

@@ -12,6 +12,10 @@ written only in `Cargo.toml`, and a release tag must match it.
   see. The blink stops when the pad is hidden.
 - Syncthing conflict files (`<name>.sync-conflict-<date>-<time>-<id>.md`) no
   longer show as notes. The footer names a new one when the pad appears.
+- A note whose file was deleted outside the pad, for example by sync from
+  another machine, leaves the list when the pad appears. It no longer comes
+  back on the next save. If you had unsaved text in it, the pad saves that text
+  again and says so in the footer.
 
 ## 0.1.0
 
