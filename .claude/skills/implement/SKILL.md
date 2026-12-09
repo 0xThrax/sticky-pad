@@ -14,4 +14,4 @@ Run typechecking regularly, single test files regularly, and the full test suite
 
 Once done, commit your work to the current branch.
 
-Then call the Skill tool with "code-review" to review the work. Commit any fixes on top.
+Do not review the work here. The review runs once, in `/ready`, on the finished branch. If this session has no `/ready` skill (a cloud session), call the Skill tool with `code-review` once on the finished branch instead.
