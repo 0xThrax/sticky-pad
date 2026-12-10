@@ -26,7 +26,7 @@
 ## Notes on disk
 
 - A save is atomic: write a hidden temporary file, then rename it over the note.
-- Never delete a note. Move it to the trash and avoid an overwrite.
+- Never delete a note file that has text. Move it to the trash and avoid an overwrite. Only a blank file may be deleted.
 - A note file holds the Markdown the user typed, byte for byte.
 
 ## Tests

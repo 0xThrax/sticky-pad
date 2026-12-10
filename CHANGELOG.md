@@ -9,6 +9,11 @@ written only in `Cargo.toml`, and a release tag must match it.
   then `Escape` or `Ctrl+Q` emptied the next note and then deleted it.
 - `Ctrl+PageDown` from a blank new note goes to the next note. It no longer
   skips one.
+- A note file that is not UTF-8 text, for example one saved as Latin-1 or
+  UTF-16, is no longer shown as a blank note and then deleted. The pad skips it,
+  names it once in the footer, and never writes it.
+- A blank note whose file still has text goes to `notes/.trash/`. The pad
+  deletes a note file only when the file itself is blank.
 - A line that is just arithmetic, such as `1200 * 3 + 40`, shows its answer at
   the end of the line while you edit. `F5` works out the line the caret is on.
   The answer is a display only: the note file keeps exactly what you typed.

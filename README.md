@@ -131,7 +131,13 @@ again. The file on disk is never rewritten by either view.
 Notes live in `~/.local/share/sticky-pad/notes/` (or under `$XDG_DATA_HOME`),
 one `.md` file per note, newest first. Edits save after 300 ms of idle, and at
 once when you hide the pad, switch notes, or quit. Saves are atomic. A blank
-note is removed when you hide the pad or switch away from it.
+note is removed when you hide the pad or switch away from it. If its file still
+has text, for example from another program, the file goes to `notes/.trash/`.
+
+A `.md` file that is not UTF-8 text is not a note. The pad does not list it and
+never writes it, and the footer names it once. If a note you have open changes
+into such a file, the pad drops it and saves your unsaved text beside it as
+`<name>.conflict.md`.
 
 You can edit the files with any other program. When the pad is focused again,
 it reloads a changed note, picks up new `.md` files, and drops notes with text

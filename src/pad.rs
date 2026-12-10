@@ -440,7 +440,14 @@ impl Pad {
                 self.load(ix, window, cx);
             }
         }
-        self.drop_deleted(&changes.deleted, pad_changed, &editor_text, window, cx);
+        self.drop_gone(
+            &changes.deleted,
+            &changes.unreadable_notes,
+            pad_changed,
+            &editor_text,
+            window,
+            cx,
+        );
         // New and changed notes take their mtime place. The open note moves
         // with the sort, so the editor keeps showing it.
         self.current = self.store.sort_newest_first(self.current);
@@ -462,23 +469,49 @@ impl Pad {
                 ))
             }
         }
+        if self.notice.is_none() {
+            match changes.unreadable.as_slice() {
+                [] => {}
+                [name] => self.notice = Some(format!("Skipped {name}: not UTF-8 text.")),
+                names => {
+                    self.notice = Some(format!(
+                        "Skipped {} files that are not UTF-8 text.",
+                        names.len()
+                    ))
+                }
+            }
+        }
         cx.notify();
     }
 
-    /// Drop notes whose file something outside the pad deleted, so a later
-    /// save cannot bring them back. The open note with an unsaved edit is the
-    /// exception: its text is saved again, because the pad never loses typing.
-    fn drop_deleted(
+    /// Drop notes whose file something outside the pad deleted, or changed
+    /// into something that is not UTF-8 text, so a later save cannot write
+    /// over them. The open note with an unsaved edit keeps its typing: over a
+    /// deleted file the text is saved again, and beside an unreadable file it
+    /// goes to a conflict copy.
+    fn drop_gone(
         &mut self,
         deleted: &[usize],
+        unreadable: &[usize],
         pad_changed: bool,
         editor_text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut gone: Vec<(usize, bool)> = deleted
+            .iter()
+            .map(|&ix| (ix, false))
+            .chain(unreadable.iter().map(|&ix| (ix, true)))
+            .collect();
+        gone.sort_unstable_by_key(|&(ix, _)| std::cmp::Reverse(ix));
         let mut open_dropped = false;
-        for &ix in deleted.iter().rev() {
-            if ix == self.current && pad_changed {
+        for (ix, is_unreadable) in gone {
+            if is_unreadable && ix == self.current && pad_changed {
+                if !self.save_typing_beside(ix, editor_text, cx) {
+                    // Keep the note, so the typing is not lost with it.
+                    continue;
+                }
+            } else if ix == self.current && pad_changed {
                 // The store's copy differs from the editor, so this writes.
                 match self.store.save(ix, editor_text) {
                     Ok(()) => {
@@ -505,6 +538,31 @@ impl Pad {
             let ix = self.current.min(self.store.notes.len() - 1);
             self.load(ix, window, cx);
         }
+    }
+
+    /// Save the pad's text for an unreadable note to a conflict copy beside it.
+    /// Returns whether the copy was written.
+    fn save_typing_beside(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) -> bool {
+        let name = self.store.notes[ix]
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let target = unused_path(&self.store.dir, &conflict_name(&name));
+        if let Err(err) = fs::write(&target, text) {
+            self.save_state = SaveState::Failed(err.to_string());
+            cx.notify();
+            return false;
+        }
+        let saved = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.notice = Some(format!(
+            "{name} is not UTF-8 text. Current text saved as {saved}."
+        ));
+        cx.notify();
+        true
     }
 
     /// Save the disk version of a note the pad also changed to a conflict file.
@@ -594,7 +652,17 @@ impl Pad {
             self.save_state = SaveState::Failed(reason);
             return false;
         }
-        if body.trim().is_empty() && self.store.prune_empty(ix) {
+        if !body.trim().is_empty() {
+            return false;
+        }
+        let pruned = match self.store.prune_empty(ix) {
+            Ok(pruned) => pruned,
+            Err(err) => {
+                self.save_state = SaveState::Failed(err.to_string());
+                false
+            }
+        };
+        if pruned {
             if self.store.notes.is_empty() {
                 self.store.create();
             }
@@ -2590,6 +2658,64 @@ mod tests {
         press(window, "ctrl-n", cx);
         press(window, "ctrl-pageup", cx);
         assert_eq!(value(&pad, cx), "new body\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_unreadable_note_is_never_deleted(cx: &mut TestAppContext) {
+        let dir = dir("unreadable-kept");
+        fs::write(dir.join("latin1.md"), b"caf\xe9\n").unwrap();
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        focus(window, cx);
+        assert_eq!(count(&pad, cx), 1, "the unreadable file is not a note");
+
+        press(window, "ctrl-pagedown", cx);
+        press(window, "escape", cx);
+        blur(window, cx);
+        focus(window, cx);
+        press(window, "ctrl-n", cx);
+        press(window, "ctrl-pagedown", cx);
+        press(window, "ctrl-q", cx);
+        pad.update(cx, |pad, cx| pad.flush_current(cx));
+
+        assert_eq!(fs::read(dir.join("latin1.md")).unwrap(), b"caf\xe9\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\n"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_note_that_becomes_unreadable_keeps_its_file_and_the_typing(cx: &mut TestAppContext) {
+        let dir = dir("became-unreadable");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        focus(window, cx);
+        type_text(window, "typed", cx);
+
+        fs::write(dir.join("new.md"), b"caf\xe9\n").unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("new.md"))
+            .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(3_000))
+            .unwrap();
+        pick_up(&pad, window, cx);
+
+        assert_eq!(fs::read(dir.join("new.md")).unwrap(), b"caf\xe9\n");
+        assert_eq!(count(&pad, cx), 1, "only the readable note is listed");
+        let copy = fs::read_to_string(dir.join("new.conflict.md")).unwrap();
+        assert!(copy.ends_with("typed"), "the typing is kept: {copy:?}");
+
+        // Leaving the remaining note must not touch the unreadable file.
+        press(window, "escape", cx);
+        blur(window, cx);
+        assert_eq!(fs::read(dir.join("new.md")).unwrap(), b"caf\xe9\n");
 
         fs::remove_dir_all(&dir).unwrap();
     }

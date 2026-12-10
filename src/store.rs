@@ -20,6 +20,11 @@ pub struct Store {
     pub notes: Vec<Note>,
     /// Sync conflict copies that a [`Store::refresh`] already reported.
     reported_sync_conflicts: HashSet<String>,
+    /// `*.md` files that could not be read as UTF-8 text, so they are not
+    /// notes. A [`Store::refresh`] reports each one once.
+    unreadable: HashSet<String>,
+    /// Names in `unreadable` that a refresh has already reported.
+    reported_unreadable: HashSet<String>,
 }
 
 /// What one [`Store::refresh`] found by comparing the directory with the notes
@@ -39,14 +44,25 @@ pub struct Changes {
     /// outside the pad deleted them, for example Sync from another machine.
     /// The store still holds them, so the pad decides what to do.
     pub deleted: Vec<usize>,
+    /// File names of `*.md` files that cannot be read as UTF-8 text, not
+    /// reported before. They are not notes, and the pad never writes them.
+    pub unreadable: Vec<String>,
+    /// Indexes into notes, ascending, of notes whose file changed on disk and
+    /// can no longer be read as UTF-8 text. The store still holds them with
+    /// their last readable body, so the pad decides what to do.
+    pub unreadable_notes: Vec<usize>,
 }
 
 impl Store {
     /// Create `dir` and `dir/.trash`, then load `*.md` newest first.
+    ///
+    /// A file that cannot be read as UTF-8 text is not loaded. The first
+    /// [`Store::refresh`] reports it.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         fs::create_dir_all(dir.join(".trash"))?;
         let mut notes = Vec::new();
+        let mut unreadable = HashSet::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -56,7 +72,10 @@ impl Store {
             }
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "md") && path.is_file() {
-                let body = fs::read_to_string(&path).unwrap_or_default();
+                let Ok(body) = fs::read_to_string(&path) else {
+                    unreadable.insert(name.to_string());
+                    continue;
+                };
                 let modified = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(UNIX_EPOCH);
@@ -72,6 +91,8 @@ impl Store {
             dir,
             notes,
             reported_sync_conflicts: HashSet::new(),
+            unreadable,
+            reported_unreadable: HashSet::new(),
         })
     }
 
@@ -107,7 +128,13 @@ impl Store {
                 if self.notes.iter().any(|n| n.path == path) {
                     continue;
                 }
-                let body = fs::read_to_string(&path).unwrap_or_default();
+                let Ok(body) = fs::read_to_string(&path) else {
+                    self.unreadable.insert(name.to_string());
+                    continue;
+                };
+                // A file that is readable again becomes a note again.
+                self.unreadable.remove(name.as_ref());
+                self.reported_unreadable.remove(name.as_ref());
                 let modified = fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .unwrap_or(UNIX_EPOCH);
@@ -132,11 +159,28 @@ impl Store {
             if modified == note.modified {
                 continue;
             }
-            let body = fs::read_to_string(&note.path).unwrap_or_default();
+            let Ok(body) = fs::read_to_string(&note.path) else {
+                if let Some(name) = note.path.file_name() {
+                    let name = name.to_string_lossy().to_string();
+                    self.unreadable.insert(name.clone());
+                    self.reported_unreadable.insert(name);
+                }
+                changes.unreadable_notes.push(ix);
+                continue;
+            };
             note.body = body.clone();
             note.modified = modified;
             changes.modified.push((ix, body));
         }
+
+        let mut unreported: Vec<String> = self
+            .unreadable
+            .difference(&self.reported_unreadable)
+            .cloned()
+            .collect();
+        unreported.sort();
+        self.reported_unreadable.extend(unreported.iter().cloned());
+        changes.unreadable = unreported;
 
         changes
     }
@@ -202,18 +246,30 @@ impl Store {
         self.notes.remove(ix);
     }
 
-    /// Remove a blank note and its file. Returns whether it was removed.
-    pub fn prune_empty(&mut self, ix: usize) -> bool {
+    /// Remove a blank note from the list. Returns whether it was removed.
+    ///
+    /// The file is deleted only when it holds no text. A file that still has
+    /// text, or that cannot be read, goes to `.trash/` instead, so a pad whose
+    /// copy is out of step with the disk never deletes text.
+    pub fn prune_empty(&mut self, ix: usize) -> io::Result<bool> {
         let note = &self.notes[ix];
         if !note.body.trim().is_empty() {
-            return false;
+            return Ok(false);
         }
         let path = note.path.clone();
         if path.exists() {
-            let _ = fs::remove_file(&path);
+            match fs::read_to_string(&path) {
+                Ok(disk) if disk.trim().is_empty() => fs::remove_file(&path)?,
+                _ => {
+                    let trash = self.dir.join(".trash");
+                    fs::create_dir_all(&trash)?;
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    fs::rename(&path, unused_path(&trash, &name))?;
+                }
+            }
         }
         self.notes.remove(ix);
-        true
+        Ok(true)
     }
 
     /// Move a note into `.trash/`, suffixing the name on collision.
@@ -397,9 +453,74 @@ mod tests {
         assert!(path.exists());
 
         store.save(ix, "  \n").unwrap();
-        assert!(store.prune_empty(ix));
+        assert!(store.prune_empty(ix).unwrap());
         assert!(!path.exists());
         assert!(store.notes.is_empty());
+        assert_eq!(fs::read_dir(dir.join(".trash")).unwrap().count(), 0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pruning_a_note_whose_file_has_text_moves_the_file_to_the_trash() {
+        let dir = temp_dir("prune-trash");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        let path = store.notes[ix].path.clone();
+        store.save(ix, "content\n").unwrap();
+        // The pad's copy is blank, but the file on disk still has text.
+        store.notes[ix].body.clear();
+
+        assert!(store.prune_empty(ix).unwrap());
+        assert!(!path.exists());
+        let trashed = dir.join(".trash").join(path.file_name().unwrap());
+        assert_eq!(fs::read_to_string(trashed).unwrap(), "content\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_file_is_skipped_and_reported_once() {
+        let dir = temp_dir("unreadable");
+        fs::write(dir.join("latin1.md"), b"caf\xe9\n").unwrap();
+        fs::write(dir.join("good.md"), "good\n").unwrap();
+
+        let mut store = Store::open(dir.clone()).unwrap();
+        let names: Vec<String> = store
+            .notes
+            .iter()
+            .map(|n| n.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["good.md"]);
+
+        let changes = store.refresh();
+        assert_eq!(changes.unreadable, vec!["latin1.md".to_string()]);
+        assert!(changes.added.is_empty());
+        assert!(store.refresh().unreadable.is_empty(), "reported once");
+        assert_eq!(fs::read(dir.join("latin1.md")).unwrap(), b"caf\xe9\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_reports_a_note_that_became_unreadable() {
+        let dir = temp_dir("became-unreadable");
+        let path = dir.join("a.md");
+        fs::write(&path, "a\n").unwrap();
+        set_mtime(&path, 1_000);
+        let mut store = Store::open(dir.clone()).unwrap();
+
+        fs::write(&path, b"caf\xe9\n").unwrap();
+        set_mtime(&path, 2_000);
+        let changes = store.refresh();
+
+        assert_eq!(changes.unreadable_notes, vec![0]);
+        assert!(changes.modified.is_empty());
+        assert_eq!(store.notes[0].body, "a\n", "the pad's copy is kept");
+        assert!(
+            store.refresh().unreadable.is_empty(),
+            "a note reported as unreadable is not reported again as a file"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
