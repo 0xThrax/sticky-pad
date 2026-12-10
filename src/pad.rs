@@ -243,7 +243,9 @@ impl Pad {
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor_event),
             cx.observe(&editor, |this, _editor, cx| this.sync_reveal(cx)),
-            cx.on_release(|this, cx| this.flush_current(cx)),
+            cx.on_release(|this, cx| {
+                this.flush_current(cx);
+            }),
         ];
         let at_rest = cx.new(|cx| {
             TextViewState::markdown("", cx)
@@ -577,22 +579,38 @@ impl Pad {
     }
 
     /// Save the current note, then prune it when blank. Keeps `current` valid.
-    fn flush_current(&mut self, cx: &App) {
+    ///
+    /// Returns `true` when the note was pruned. `current` then points at a
+    /// neighbor note while the editor still holds the pruned text, so the
+    /// caller must load `current` before anything saves the editor again.
+    fn flush_current(&mut self, cx: &App) -> bool {
         if self.store.notes.is_empty() {
-            return;
+            return false;
         }
         let ix = self.current.min(self.store.notes.len() - 1);
         self.current = ix;
         let body = self.editor.read(cx).value().to_string();
         if let Err(reason) = self.store.save(ix, &body).map_err(|err| err.to_string()) {
             self.save_state = SaveState::Failed(reason);
-            return;
+            return false;
         }
         if body.trim().is_empty() && self.store.prune_empty(ix) {
             if self.store.notes.is_empty() {
                 self.store.create();
             }
             self.current = self.current.min(self.store.notes.len() - 1);
+            return true;
+        }
+        false
+    }
+
+    /// Flush the current note, and reload the editor when the flush pruned it.
+    ///
+    /// Without the reload, the blur save after a hide, or the `on_release`
+    /// flush at quit, writes the pruned blank text over the neighbor note.
+    fn flush_and_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flush_current(cx) {
+            self.load(self.current, window, cx);
         }
     }
 
@@ -617,12 +635,16 @@ impl Pad {
     }
 
     fn switch(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_current(cx);
+        let from = self.current as isize;
+        let pruned = self.flush_current(cx);
         if self.store.notes.is_empty() {
             self.store.create();
         }
+        // A prune removed the note at `from`, so every older note moved up
+        // one place and the next older note now sits at `from` itself.
+        let shift = if pruned && delta > 0 { 1 } else { 0 };
         let last = self.store.notes.len() as isize - 1;
-        let target = (self.current as isize + delta).clamp(0, last) as usize;
+        let target = (from + delta - shift).clamp(0, last) as usize;
         self.load(target, window, cx);
     }
 
@@ -713,7 +735,7 @@ impl Pad {
             return;
         }
         self.save_task = None;
-        self.flush_current(cx);
+        self.flush_and_reload(window, cx);
         hide::request();
         if !matches!(self.save_state, SaveState::Failed(_)) {
             self.save_state = SaveState::Saved;
@@ -721,9 +743,9 @@ impl Pad {
         cx.notify();
     }
 
-    fn quit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_task = None;
-        self.flush_current(cx);
+        self.flush_and_reload(window, cx);
         cx.quit();
     }
 
@@ -2196,7 +2218,6 @@ mod tests {
     use std::fs;
     use std::ops::Range;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
     use std::time::{Duration, UNIX_EPOCH};
 
     use gpui_kit::test::TestWindowExt as _;
@@ -2506,6 +2527,74 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn hiding_a_blank_new_note_keeps_the_next_note(cx: &mut TestAppContext) {
+        let dir = dir("prune-hide");
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        focus(window, cx);
+
+        press(window, "ctrl-n", cx);
+        press(window, "escape", cx);
+        // A real hide deactivates the window, and the editor's blur saves.
+        blur(window, cx);
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\n"
+        );
+        assert_eq!(value(&pad, cx), "new body\n");
+
+        focus(window, cx);
+        press(window, "escape", cx);
+        blur(window, cx);
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\n"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn quitting_from_a_blank_new_note_keeps_the_next_note(cx: &mut TestAppContext) {
+        let dir = dir("prune-quit");
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        focus(window, cx);
+
+        press(window, "ctrl-n", cx);
+        // The test platform ignores `cx.quit()`, so run the flush that
+        // `on_release` runs when gpui drops the pad at shutdown.
+        press(window, "ctrl-q", cx);
+        pad.update(cx, |pad, cx| pad.flush_current(cx));
+
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\n"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn older_from_a_blank_new_note_shows_the_next_note(cx: &mut TestAppContext) {
+        let dir = dir("prune-switch");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-n", cx);
+        press(window, "ctrl-pagedown", cx);
+        assert_eq!(value(&pad, cx), "new body\n");
+
+        press(window, "ctrl-n", cx);
+        press(window, "ctrl-pageup", cx);
+        assert_eq!(value(&pad, cx), "new body\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn ctrl_pageup_pagedown_cycle(cx: &mut TestAppContext) {
         let dir = dir("t7b");
         write_note(&dir, "old.md", "old body\n", 1_000);
@@ -2532,13 +2621,13 @@ mod tests {
         cx.run_until_parked();
 
         type_text(window, "hello", cx);
-        HIDE_CALLS.store(0, Ordering::SeqCst);
+        HIDE_CALLS.with(|calls| calls.set(0));
 
         press(window, "escape", cx);
 
         let body = fs::read_to_string(dir.join("new.md")).unwrap();
         assert!(body.ends_with("hello"), "body not saved at once: {body:?}");
-        assert_eq!(HIDE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(HIDE_CALLS.with(|calls| calls.get()), 1);
         assert_eq!(value(&pad, cx), "new body\nhello");
 
         fs::remove_dir_all(&dir).unwrap();

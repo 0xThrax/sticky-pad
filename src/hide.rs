@@ -7,19 +7,24 @@ use std::process::{Command, Stdio};
 use std::fs;
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 /// The toggle helper, named after the crate so a rename cannot leave it behind.
 const TOGGLE: &str = concat!(env!("CARGO_PKG_NAME"), "-toggle");
 
-/// Number of `request()` calls in tests.
 #[cfg(test)]
-pub static HIDE_CALLS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Number of `request()` calls in tests, per thread.
+    ///
+    /// Each gpui test runs its app on its own thread. A process-wide counter
+    /// mixes the counts of tests that run in parallel.
+    pub static HIDE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Ask the toggle script to hide the pad. A no-op outside Hyprland.
 pub fn request() {
     #[cfg(test)]
-    HIDE_CALLS.fetch_add(1, Ordering::SeqCst);
+    HIDE_CALLS.with(|calls| calls.set(calls.get() + 1));
     #[cfg(not(test))]
     spawn_toggle("hide");
 }
