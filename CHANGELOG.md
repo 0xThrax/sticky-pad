@@ -5,6 +5,16 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- A second press of a format key takes the markers off again, as the README
+  says. Before, it added a second pair.
+- `Enter` at the start of a list item moves the item down. Before, it doubled
+  the marker.
+- Notes with CRLF line endings keep them through `Enter` and the line keys,
+  and `Enter` on an empty item ends the list there too.
+- `Ctrl+Shift+8` decides once for the whole selection: it bullets every line,
+  or unbullets them when all are bullets. It adds the marker after the indent.
+- A line key on a selection that ends at the start of a line leaves that line
+  alone.
 - If an installed Vulkan driver cannot open the window, the pad prints the
   error and starts again once with OpenGL. Before, it aborted with no message.
 - `sticky-pad-toggle` on a named workspace shows the pad there. Before, the

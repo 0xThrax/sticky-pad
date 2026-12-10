@@ -99,7 +99,7 @@ The script needs `jq`. When no pad runs, `show` and `toggle` start one, through
 | `Ctrl+H` | Highlight (`==text==`) |
 | `Ctrl+U` | Underline (`<u>text</u>`) |
 | `Ctrl+Shift+X` | Strikethrough (`~~text~~`) |
-| `Ctrl+Shift+8` | Bullet the selected lines (`- `) |
+| `Ctrl+Shift+8` | Bullet the selected lines (`- `), or unbullet them when all are bullets |
 | `Ctrl+Shift+1` | Make the selected lines a heading (`# `) |
 | `Ctrl+Enter` | Cycle a line through plain, `- [ ] `, and `- [x] ` |
 | `Tab` / `Shift+Tab` | Indent or outdent the selected list lines |
@@ -114,7 +114,8 @@ control in the footer offers the same actions, plus heading levels 2 to 6.
 
 `Enter` at the end of a list item starts the next item: `- milk` continues with
 `- `, `3. x` with `4. `, and `- [x] done` with `- [ ] `. `Enter` on an empty item
-ends the list. `Shift+Enter` inserts a plain line break.
+ends the list. `Enter` before the marker moves the item down one line.
+`Shift+Enter` inserts a plain line break.
 
 ### Markdown
 

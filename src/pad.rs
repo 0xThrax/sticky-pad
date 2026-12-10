@@ -904,6 +904,15 @@ impl Pad {
         editor.update(cx, |editor, cx| {
             let text = editor.value().to_string();
             let range = clamp_range(&text, editor.selected_range());
+            // After a wrap the selection is the inner text, so a second press
+            // finds the markers just outside it and takes them off.
+            if let Some(outer) = surrounding_pair(&text, range.clone(), open, close) {
+                let inner = text[range.clone()].to_string();
+                editor.set_selected_range(outer.clone(), cx);
+                editor.replace(SharedString::from(inner.clone()), window, cx);
+                editor.set_selected_range(outer.start..outer.start + inner.len(), cx);
+                return;
+            }
             let selected = text[range.clone()].to_string();
             let (inner, wrapping) = match unwrap(&selected, open, close) {
                 Some(inner) => (inner.to_string(), false),
@@ -922,13 +931,30 @@ impl Pad {
         self.save_now(cx);
     }
 
-    /// Add or remove a line marker on every line the selection touches.
-    fn toggle_lines(&mut self, prefix: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.rewrite_lines(window, cx, move |line| toggle_line(line, prefix));
-    }
-
+    /// Bullet every line the selection touches, or take the bullets off when
+    /// every line with text already has one. The choice is made once for the
+    /// whole selection, so mixed lines all end up bulleted.
     fn toggle_bullet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_lines(BULLET_PREFIX, window, cx);
+        let (remove, skip_blank) = {
+            let editor = self.editor.read(cx);
+            let text = editor.value().to_string();
+            let region = line_region(&text, clamp_range(&text, editor.selected_range()));
+            let lines: Vec<&str> = text[region].split('\n').collect();
+            let with_text: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            let skip_blank = !with_text.is_empty();
+            let considered = if skip_blank { with_text } else { lines };
+            (
+                considered.iter().all(|line| is_bullet_line(line)),
+                skip_blank,
+            )
+        };
+        self.rewrite_lines(window, cx, move |line| {
+            bullet_line(line, remove, skip_blank)
+        });
     }
 
     fn toggle_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1630,10 +1656,20 @@ fn continue_list(
     let caret = caret.min(text.len());
     let line_start = text[..caret].rfind('\n').map_or(0, |ix| ix + 1);
     let line_end = text[caret..].find('\n').map_or(text.len(), |ix| caret + ix);
+    // A CRLF line ends before its `\r`, and the new line keeps that ending.
+    let (line_end, newline) = match text[line_start..line_end].strip_suffix('\r') {
+        Some(line) => (line_start + line.len(), "\r\n"),
+        None => (line_end, "\n"),
+    };
     let line = &text[line_start..line_end];
     let Some((indent, marker, next_marker)) = markdown::list_prefix_at(text, line_start) else {
         return false;
     };
+    // A caret before the end of the marker gets a plain newline, which moves
+    // the whole item down instead of splitting its marker.
+    if caret < line_start + indent.len() + marker.len() {
+        return false;
+    }
     let content = &line[indent.len() + marker.len()..];
     if content.is_empty() {
         // The line holds only a marker: drop it and leave the list.
@@ -1641,9 +1677,10 @@ fn continue_list(
         editor.replace(SharedString::from(""), window, cx);
         editor.set_selected_range(line_start..line_start, cx);
     } else {
+        let caret = caret.min(line_end);
         editor.set_selected_range(caret..caret, cx);
         editor.replace(
-            SharedString::from(format!("\n{indent}{next_marker}")),
+            SharedString::from(format!("{newline}{indent}{next_marker}")),
             window,
             cx,
         );
@@ -1689,13 +1726,46 @@ fn unwrap<'a>(selected: &'a str, open: &str, close: &str) -> Option<&'a str> {
     (!inner.is_empty()).then_some(inner)
 }
 
-/// Add or remove `prefix` on one line.
-fn toggle_line(line: &str, prefix: &str) -> String {
-    if let Some(rest) = line.strip_prefix(prefix) {
-        rest.to_string()
-    } else {
-        format!("{prefix}{line}")
+/// The range of `open`, the selection, and `close`, when the markers sit just
+/// outside `range`.
+fn surrounding_pair(
+    text: &str,
+    range: Range<usize>,
+    open: &str,
+    close: &str,
+) -> Option<Range<usize>> {
+    let start = range.start.checked_sub(open.len())?;
+    let end = range.end + close.len();
+    (text.get(start..range.start)? == open && text.get(range.end..end)? == close)
+        .then_some(start..end)
+}
+
+/// Whether `line` is a plain bullet item (`- `, `* `, or `+ `), at any indent.
+fn is_bullet_line(line: &str) -> bool {
+    markdown::list_prefix(line)
+        .is_some_and(|(_, marker, _)| matches!(marker.as_str(), "- " | "* " | "+ "))
+}
+
+/// The bullet key's change to one line.
+///
+/// With `remove`, a bullet item loses its marker and keeps its indent.
+/// Otherwise a line that is not a list item gets `- ` after its indent. A list
+/// item keeps its marker, and a blank line stays blank when `skip_blank`.
+fn bullet_line(line: &str, remove: bool, skip_blank: bool) -> String {
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (indent, rest) = line.split_at(indent_len);
+    if remove {
+        return match markdown::list_prefix(line) {
+            Some((_, marker, _)) if is_bullet_line(line) => {
+                format!("{indent}{}", &rest[marker.len()..])
+            }
+            _ => line.to_string(),
+        };
     }
+    if markdown::list_prefix(line).is_some() || (skip_blank && line.trim().is_empty()) {
+        return line.to_string();
+    }
+    format!("{indent}{BULLET_PREFIX}{rest}")
 }
 
 /// Set an H1 heading on one line, or remove the heading when it already is one.
@@ -1794,11 +1864,22 @@ fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// Whole lines spanned by `range`, so a multi-line edit keeps its newlines.
+///
+/// A selection that ends at the start of a line does not take that line. The
+/// region ends before a CRLF line's `\r`, because the editor never puts a
+/// selection end between `\r` and `\n`.
 fn line_region(text: &str, range: Range<usize>) -> Range<usize> {
     let start = text[..range.start].rfind('\n').map_or(0, |ix| ix + 1);
-    let end = text[range.end..]
-        .find('\n')
-        .map_or(text.len(), |ix| range.end + ix);
+    let mut from = range.end;
+    if range.end > range.start && text[..range.end].ends_with('\n') {
+        from -= 1;
+    }
+    let end = text[from..].find('\n').map_or(text.len(), |ix| from + ix);
+    let end = if end > start && text[..end].ends_with('\r') {
+        end - 1
+    } else {
+        end
+    };
     start..end
 }
 
@@ -2361,9 +2442,10 @@ mod tests {
         AtRestDisplay, BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HEADING_STYLES,
         HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, QUIT_CALLS, RefreshAnswer, SAVE_DELAY,
         STRIKETHROUGH, SaveState, Strikethrough, Surface, UNDERLINE, Underline,
-        at_rest_highlight_ranges, bind_keys, clamp_range, conflict_name, cycle_task_line,
-        estimate_block_height, highlight_runs, highlight_runs_reference, indent_line, line_region,
-        markdown, outdent_line, remap_offset, toggle_heading_line, toggle_line, unwrap,
+        at_rest_highlight_ranges, bind_keys, bullet_line, clamp_range, conflict_name,
+        cycle_task_line, estimate_block_height, highlight_runs, highlight_runs_reference,
+        indent_line, line_region, markdown, outdent_line, remap_offset, toggle_heading_line,
+        unwrap,
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
@@ -3347,6 +3429,92 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Open `body` as the only note, select `range`, and press each key.
+    fn edit(
+        name: &str,
+        body: &str,
+        range: Range<usize>,
+        keys: &[&str],
+        cx: &mut TestAppContext,
+    ) -> String {
+        let dir = dir(name);
+        write_note(&dir, "new.md", body, 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+        select(&pad, range, cx);
+        for key in keys {
+            press(window, key, cx);
+        }
+        let text = value(&pad, cx);
+        fs::remove_dir_all(&dir).unwrap();
+        text
+    }
+
+    #[gpui_kit::test]
+    fn a_second_format_key_press_removes_the_markers(cx: &mut TestAppContext) {
+        assert_eq!(
+            edit("fmt-twice", "buy milk", 4..8, &["ctrl-b", "ctrl-b"], cx),
+            "buy milk"
+        );
+        assert_eq!(edit("fmt-caret", "a", 1..1, &["ctrl-b", "ctrl-b"], cx), "a");
+        assert_eq!(
+            edit("fmt-under", "buy milk", 4..8, &["ctrl-u", "ctrl-u"], cx),
+            "buy milk"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_at_the_start_of_a_list_item_moves_it_down(cx: &mut TestAppContext) {
+        assert_eq!(
+            edit("enter-col0", "- milk", 0..0, &["enter"], cx),
+            "\n- milk"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn line_keys_keep_crlf_line_endings(cx: &mut TestAppContext) {
+        assert_eq!(
+            edit("crlf-bullet", "- a\r\nb\r\n", 0..0, &["ctrl-shift-8"], cx),
+            "a\r\nb\r\n"
+        );
+        assert_eq!(
+            edit("crlf-continue", "- a\r\nb", 3..3, &["enter"], cx),
+            "- a\r\n- \r\nb"
+        );
+        assert_eq!(
+            edit("crlf-end", "- a\r\n- \r\nb", 7..7, &["enter"], cx),
+            "- a\r\n\r\nb"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_bullet_key_decides_once_for_the_whole_selection(cx: &mut TestAppContext) {
+        assert_eq!(
+            edit("bullet-mixed", "- a\n- b\nc", 0..9, &["ctrl-shift-8"], cx),
+            "- a\n- b\n- c"
+        );
+        assert_eq!(
+            edit("bullet-all", "- a\n- b\n- c", 0..11, &["ctrl-shift-8"], cx),
+            "a\nb\nc"
+        );
+        assert_eq!(
+            edit("bullet-nested", "  - sub", 0..0, &["ctrl-shift-8"], cx),
+            "  sub"
+        );
+        assert_eq!(
+            edit("bullet-indent", "  milk", 0..0, &["ctrl-shift-8"], cx),
+            "  - milk"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_that_ends_at_a_line_start_leaves_that_line(cx: &mut TestAppContext) {
+        assert_eq!(
+            edit("region-end", "a\nb\nc", 0..2, &["ctrl-shift-8"], cx),
+            "- a\nb\nc"
+        );
+    }
+
     #[gpui_kit::test]
     fn enter_continues_a_bullet_list(cx: &mut TestAppContext) {
         let dir = dir("t-enter1");
@@ -3741,14 +3909,25 @@ mod tests {
     }
 
     #[test]
-    fn line_prefixes_toggle_one_marker_at_a_time() {
-        assert_eq!(toggle_line("milk", BULLET_PREFIX), "- milk");
-        assert_eq!(toggle_line("- milk", BULLET_PREFIX), "milk");
-        assert_eq!(toggle_line("", BULLET_PREFIX), "- ");
+    fn bullet_line_adds_or_removes_one_marker() {
+        assert_eq!(bullet_line("milk", false, false), "- milk");
+        assert_eq!(bullet_line("- milk", true, false), "milk");
+        assert_eq!(bullet_line("", false, false), "- ");
+        assert_eq!(bullet_line("", false, true), "", "a blank line in a block");
         assert_eq!(
-            toggle_line("  milk", BULLET_PREFIX),
-            "-   milk",
+            bullet_line("  milk", false, false),
+            "  - milk",
             "indent is kept"
+        );
+        assert_eq!(
+            bullet_line("1. x", false, false),
+            "1. x",
+            "a list item stays"
+        );
+        assert_eq!(
+            bullet_line("- [ ] x", true, false),
+            "- [ ] x",
+            "a task stays"
         );
         assert_eq!(BULLET_PREFIX, "- ");
         assert_eq!(HEADING_PREFIX, "# ");
@@ -3868,9 +4047,19 @@ mod tests {
     fn line_region_grows_to_whole_lines() {
         assert_eq!(line_region("a\nb\nc", 0..1), 0..1);
         assert_eq!(
-            line_region("a\nb\nc", 0..2),
+            line_region("a\nb\nc", 0..3),
             0..3,
             "two lines, tail newline cut"
+        );
+        assert_eq!(
+            line_region("a\nb\nc", 0..2),
+            0..1,
+            "a selection that ends at a line start leaves that line"
+        );
+        assert_eq!(
+            line_region("a\r\nb", 0..0),
+            0..1,
+            "a CRLF line ends before its \\r"
         );
         assert_eq!(
             line_region("a\nb\nc", 0..5),
@@ -3887,7 +4076,7 @@ mod tests {
 
     #[test]
     fn a_caret_keeps_its_line_and_column_through_a_bullet_toggle() {
-        let bullet = |line: &str| toggle_line(line, BULLET_PREFIX);
+        let bullet = |line: &str| bullet_line(line, line.starts_with("- "), false);
         // "milk" -> "- milk": the run that was 0..4 now sits at 2..6.
         let region = 0..4;
         assert_eq!(remap_offset("milk", region.clone(), 0, 6, &bullet), 2);
@@ -3901,7 +4090,7 @@ mod tests {
 
     #[test]
     fn a_caret_on_a_later_line_accounts_for_the_markers_above_it() {
-        let bullet = |line: &str| toggle_line(line, BULLET_PREFIX);
+        let bullet = |line: &str| bullet_line(line, line.starts_with("- "), false);
         let text = "milk\neggs";
         let region = 0..9;
         let new_len = "- milk\n- eggs".len();
