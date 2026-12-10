@@ -5,6 +5,8 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- If an installed Vulkan driver cannot open the window, the pad prints the
+  error and starts again once with OpenGL. Before, it aborted with no message.
 - `sticky-pad-toggle` on a named workspace shows the pad there. Before, the
   negative workspace id moved the pad to another workspace.
 - `sticky-pad-toggle hide`, or an unknown command, no longer starts the pad

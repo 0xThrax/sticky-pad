@@ -47,21 +47,24 @@ pub const VK_DRIVER_FILES_ENV: &str = "VK_DRIVER_FILES";
 pub const VK_ICD_FILENAMES_ENV: &str = "VK_ICD_FILENAMES";
 
 /// Point glvnd at no EGL vendor library when Vulkan can render instead.
+/// Returns whether it did, so a failed window can retry with OpenGL.
 ///
 /// Must run before any other thread or GPU context exists.
-pub fn hide_unused_egl_vendors() {
-    if let Some(value) = lean_egl_vendor_value(&|key| std::env::var_os(key), Path::new(SYSCONFDIR))
-    {
-        // Safety: nothing else is running in this process yet. The variable is
-        // only read later, when libEGL initializes on the first GPU context,
-        // which gpui creates after this call and after its threads start.
-        unsafe { std::env::set_var(EGL_VENDOR_FILES_ENV, value) };
-    }
+pub fn hide_unused_egl_vendors() -> bool {
+    let Some(value) = lean_egl_vendor_value(&|key| std::env::var_os(key), Path::new(SYSCONFDIR))
+    else {
+        return false;
+    };
+    // Safety: nothing else is running in this process yet. The variable is
+    // only read later, when libEGL initializes on the first GPU context,
+    // which gpui creates after this call and after its threads start.
+    unsafe { std::env::set_var(EGL_VENDOR_FILES_ENV, value) };
+    true
 }
 
 /// The value to set `__EGL_VENDOR_LIBRARY_FILENAMES` to, or `None` to leave the
 /// environment alone.
-fn lean_egl_vendor_value(
+pub(crate) fn lean_egl_vendor_value(
     get: &impl Fn(&str) -> Option<OsString>,
     sysconf: &Path,
 ) -> Option<&'static str> {

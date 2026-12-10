@@ -11,7 +11,9 @@ mod theme;
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -19,7 +21,7 @@ use gpui_kit::*;
 fn main() {
     // Before any thread or GPU context exists: keep glvnd from loading the
     // unused EGL vendor stack. See `gpu` for why this has to be first.
-    gpu::hide_unused_egl_vendors();
+    let egl_hidden = gpu::hide_unused_egl_vendors();
 
     let dir = notes_dir();
     let lock_path = paths::lock_path();
@@ -56,10 +58,11 @@ fn main() {
             focus: true,
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
+        if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| pad::Pad::new(store, window, cx))
-        })
-        .expect("failed to open window");
+        }) {
+            window_failed(&err, egl_hidden);
+        }
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -69,6 +72,32 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+/// Report a window that could not open, and exit.
+///
+/// When the pad hid the EGL drivers, it trusted an installed Vulkan driver
+/// that then could not render, for example in a VM. One restart with
+/// `STICKY_PAD_GL=1` gives the OpenGL backend its drivers back. The restart
+/// replaces this process, so the lock file closes and the new pad takes it.
+fn window_failed(err: &dyn std::fmt::Display, egl_hidden: bool) -> ! {
+    eprintln!("sticky-pad: cannot open a window: {err}");
+    if egl_hidden {
+        eprintln!("sticky-pad: trying again with {}=1", gpu::GL_ENV);
+        let err = gl_restart().exec();
+        eprintln!("sticky-pad: cannot restart: {err}");
+    }
+    std::process::exit(1);
+}
+
+/// The command that starts this pad again with the OpenGL drivers loaded.
+fn gl_restart() -> Command {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(paths::APP_DIR));
+    let mut cmd = Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env(gpu::GL_ENV, "1")
+        .env_remove(gpu::EGL_VENDOR_FILES_ENV);
+    cmd
 }
 
 /// The notes directory, carrying the pre-rename `tack` notes over on first run.
@@ -111,6 +140,21 @@ fn acquire_lock(path: &Path) -> io::Result<Option<File>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_gl_restart_loads_the_egl_drivers_and_stands_gpu_down() {
+        let cmd = super::gl_restart();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(super::gpu::GL_ENV),
+            Some(std::ffi::OsStr::new("1"))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new(super::gpu::EGL_VENDOR_FILES_ENV), None)));
+        // With STICKY_PAD_GL=1 set, the restarted pad hides nothing, so it
+        // cannot restart again.
+        let env = |key: &str| (key == super::gpu::GL_ENV).then(|| "1".into());
+        assert!(super::gpu::lean_egl_vendor_value(&env, std::path::Path::new("/etc")).is_none());
+    }
+
     #[test]
     fn second_instance_exits_zero() {
         let path = std::env::temp_dir().join(format!("sticky-pad-lock-{}", std::process::id()));

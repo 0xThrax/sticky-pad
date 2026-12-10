@@ -261,7 +261,9 @@ window renders through Vulkan as usual. [Footprint](#footprint) shows the
 difference on one machine.
 
 If no Vulkan driver is installed, Sticky Pad leaves the environment alone and
-the OpenGL fallback works as before. If you set `__EGL_VENDOR_LIBRARY_FILENAMES`
+the OpenGL fallback works as before. If a Vulkan driver is installed but cannot
+open the window, for example in a virtual machine, Sticky Pad prints the error
+and starts again once with `STICKY_PAD_GL=1`. If you set `__EGL_VENDOR_LIBRARY_FILENAMES`
 or `__EGL_VENDOR_LIBRARY_DIRS` yourself, Sticky Pad does not override it.
 
 If the pad shows no window or renders wrongly, start it with `STICKY_PAD_GL=1`.
