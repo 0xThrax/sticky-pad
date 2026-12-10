@@ -735,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_code_fence_contents_are_not_formatted() {
+    fn code_fence_contents_are_not_formatted() {
         let source = "```\n# comment\n_x_ and **bold**\n- item\n```\n";
         let parsed = parse(source);
         assert!(
@@ -749,14 +749,14 @@ mod tests {
     }
 
     #[test]
-    fn probe_parsing_resumes_after_a_closed_fence() {
+    fn parsing_resumes_after_a_closed_fence() {
         let source = "```\ncode\n```\n**bold**\n";
         assert_eq!(marks_of(source), vec![(15..19, Mark::Bold)]);
         assert_eq!(markers_of(source), vec![13..15, 19..21]);
     }
 
     #[test]
-    fn probe_unterminated_fence_keeps_the_block_open() {
+    fn unterminated_fence_keeps_the_block_open() {
         let source = "```\n# title\nnot _italic_\n";
         let parsed = parse(source);
         assert!(parsed.content.is_empty(), "source was {source:?}");
@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_list_prefix_is_none_inside_a_fence() {
+    fn list_prefix_is_none_inside_a_fence() {
         // `- item` on line 2 is fenced; `- real` on line 4 is not.
         let source = "```\n- item\n```\n- real\n";
         assert_eq!(list_prefix_at(source, 4), None, "bullet inside a fence");
@@ -776,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_comparisons_and_arithmetic_stay_literal() {
+    fn comparisons_and_arithmetic_stay_literal() {
         for source in ["a == b and c == d", "x ~~ y ~~ z", "2 == 3", "10 ~~ 4"] {
             let parsed = parse(source);
             assert!(parsed.content.is_empty(), "source was {source:?}");
@@ -787,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_link_and_autolink_urls_are_not_parsed() {
+    fn link_and_autolink_urls_are_not_parsed() {
         for source in [
             "[label](https://a.com/_x_)",
             "<https://a.com/_x_>",
@@ -802,13 +802,13 @@ mod tests {
     }
 
     #[test]
-    fn probe_double_underscore_is_strong() {
+    fn double_underscore_is_strong() {
         assert_eq!(marks_of("__strong__"), vec![(2..8, Mark::Bold)]);
         assert_eq!(markers_of("__strong__"), vec![0..2, 8..10]);
     }
 
     #[test]
-    fn probe_stacked_emphasis_stays_literal() {
+    fn stacked_emphasis_stays_literal() {
         for source in ["***both***", "**bold *italic**"] {
             let parsed = parse(source);
             assert!(parsed.content.is_empty(), "source was {source:?}");
@@ -817,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_backslash_escapes_keep_markers_literal() {
+    fn backslash_escapes_keep_markers_literal() {
         for source in [
             "\\*not italic\\*",
             "\\_not italic\\_",
@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_tab_indent_and_paren_number_are_lists() {
+    fn tab_indent_and_paren_number_are_lists() {
         assert_eq!(
             list_prefix("\t- item"),
             Some(("\t".into(), "- ".into(), "- ".into()))
@@ -873,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_blocks_split_headings_paragraphs_and_lists() {
+    fn blocks_split_headings_paragraphs_and_lists() {
         let source = "# Title\npara one\nstill one\n- item\n\npara two\n";
         assert_eq!(
             blocks(source),
@@ -883,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_blocks_touched_expands_a_caret_and_spans_a_selection() {
+    fn blocks_touched_expands_a_caret_and_spans_a_selection() {
         let source = "a\nb\n\n- c\n";
         assert_eq!(
             blocks_touched(source, &(1..1)),

@@ -12,14 +12,21 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// One note: a Markdown file in the notes directory.
 pub struct Note {
+    /// The file of the note.
     pub path: PathBuf,
+    /// The text of the note, byte for byte as on disk.
     pub body: String,
+    /// The mtime of the file when the store last read or wrote it.
     pub modified: SystemTime,
 }
 
+/// The notes directory and the notes in it, newest first.
 pub struct Store {
+    /// The notes directory.
     pub dir: PathBuf,
+    /// The notes, newest first by mtime.
     pub notes: Vec<Note>,
     /// Sync conflict copies that a [`Store::refresh`] already reported.
     reported_sync_conflicts: HashSet<String>,

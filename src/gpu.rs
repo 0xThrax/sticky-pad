@@ -1,19 +1,19 @@
 //! Stop the pad from loading a second graphics stack it never uses.
 //!
 //! gpui builds its wgpu instance with the Vulkan and GL backends
-//! (`gpui-pre-wgpu-0.3.7/src/wgpu_context.rs:444-445`). Where Vulkan works the
-//! GL backend still opens EGL, and glvnd then loads every vendor library listed
-//! in `/usr/share/glvnd/egl_vendor.d/`. On a Radeon laptop with no NVIDIA GPU
-//! that pulls in Mesa's GL driver (LLVM, gallium) and the whole NVIDIA EGL
-//! stack: about 58 MB of resident memory and 7 threads for a driver the pad
-//! never uses. Pointing glvnd at no EGL vendor library before libEGL
-//! initializes avoids all of it; the window still maps through Vulkan.
+//! (`gpui-pre-wgpu-0.3.7/src/wgpu_context.rs:444-445`). When Vulkan works, the
+//! GL backend still opens EGL, and glvnd loads each vendor library in
+//! `/usr/share/glvnd/egl_vendor.d/`. On an AMD machine with the NVIDIA
+//! libraries installed, that loads the Mesa GL driver and the NVIDIA EGL
+//! stack: about 58 MB of resident memory and 7 threads that the pad never
+//! uses. If glvnd gets no EGL vendor library before libEGL starts, it loads
+//! none of them. The window still renders through Vulkan.
 //!
-//! glvnd reads the variable once, when libEGL initializes, so
-//! [`hide_unused_egl_vendors`] runs as the first statement of `main`. It stands
-//! down when the machine has no Vulkan ICD (the GL fallback must keep working),
-//! when the operator already set a glvnd variable, or when `STICKY_PAD_GL=1`
-//! asks for the old behavior.
+//! glvnd reads the variable once, when libEGL starts, so
+//! [`hide_unused_egl_vendors`] runs as the first statement of `main`. It does
+//! nothing when the machine has no Vulkan ICD, because the GL fallback must
+//! keep working. It also does nothing when the user already set a glvnd
+//! variable, or when `STICKY_PAD_GL=1` asks for the old behavior.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;

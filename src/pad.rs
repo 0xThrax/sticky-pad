@@ -55,6 +55,7 @@ actions!(
     ]
 );
 
+/// The key context of the pad. Every key binding of the pad is scoped to it.
 pub const CONTEXT: &str = "sticky-pad";
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// The list marker the bullet toggle writes.
@@ -341,16 +342,15 @@ impl Pad {
 
     /// Copy the editor buffer into the at-rest [`TextView`].
     ///
-    /// The rendered view reads the same in-memory buffer the editor holds, so
-    /// an unsaved edit shows at rest. It is refreshed on the focus swap rather
-    /// than on every keystroke, which keeps the extra Markdown parse off the
-    /// typing path; nothing writes to disk here.
+    /// The rendered view reads the buffer of the editor, so it shows an unsaved
+    /// edit. The pad refreshes it on the focus swap, not on each keystroke, to
+    /// keep the second Markdown parse off the typing path. This writes nothing
+    /// to disk.
     ///
-    /// The buffer is handed over as a *display source*: paired `==highlight==`
-    /// delimiters are dropped so the rendered view shows the highlight rather
-    /// than the markers, while the offset map back to the buffer is kept for
-    /// the click path (see [`AtRestDisplay`]). Unpaired markers are left alone
-    /// and render literally.
+    /// The view gets the buffer as a *display source*. It drops the paired
+    /// `==highlight==` markers, so the view shows the highlight and not the
+    /// markers. It keeps an offset map back to the buffer for clicks (see
+    /// [`AtRestDisplay`]). Unpaired markers stay and show as literal text.
     fn refresh_at_rest(&mut self, cx: &mut Context<Self>) {
         let body = self.editor.read(cx).value().to_string();
         self.at_rest_display = AtRestDisplay::new(&body);
@@ -391,10 +391,10 @@ impl Pad {
 
     /// On window activation, pick up outside edits, then take focus back.
     ///
-    /// Refresh runs even with an edit pending, so a note changed in another
-    /// editor is never silently overwritten by the pad's next keystroke: the
-    /// pad either reloads the disk version or keeps its own and writes the
-    /// disk version to a conflict copy.
+    /// The refresh runs even when an edit is pending. Without it, the next
+    /// keystroke could overwrite a note that another editor changed. The pad
+    /// reloads the disk version, or it keeps its own text and writes the disk
+    /// version to a conflict copy.
     fn on_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focused = true;
         self.pick_up_changes(window, cx);
@@ -3693,7 +3693,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_cycle_task_leaves_a_heading_alone() {
+    fn cycle_task_leaves_a_heading_alone() {
         assert_eq!(cycle_task_line("# Title"), "# Title");
         assert_eq!(cycle_task_line("## Sub"), "## Sub");
         assert_eq!(cycle_task_line("###### Six"), "###### Six");
@@ -4211,7 +4211,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_inline_delimiters_hide_off_the_caret_block() {
+    fn inline_delimiters_hide_off_the_caret_block() {
         let source = "# Title\nbuy **milk** today\n";
         let parsed = markdown::parse(source);
         // The caret is on the heading line, so the paragraph is off its block.
@@ -4233,7 +4233,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_list_and_task_markers_stay_visible_off_the_caret_block() {
+    fn list_and_task_markers_stay_visible_off_the_caret_block() {
         let source = "# Title\n- [x] done\n";
         let parsed = markdown::parse(source);
         // Caret in the heading, so the task marker's block is off the caret.
@@ -4255,7 +4255,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_a_selection_reveals_every_touched_block() {
+    fn a_selection_reveals_every_touched_block() {
         let source = "# Title\nbuy **milk**\n- item\nbuy **eggs**\n";
         let parsed = markdown::parse(source);
         // From inside the first paragraph into the second, spanning the list.
@@ -4274,7 +4274,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_focus_alone_does_not_reveal_the_whole_document() {
+    fn focus_alone_does_not_reveal_the_whole_document() {
         let source = "buy **milk**\n\nbuy **eggs**\n";
         let parsed = markdown::parse(source);
         // The caret is in the first paragraph; the editor is focused and
@@ -4289,7 +4289,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_a_wrapped_paragraph_is_one_block() {
+    fn a_wrapped_paragraph_is_one_block() {
         let source = "buy **milk**\nand **eggs**\n";
         let parsed = markdown::parse(source);
         // A caret on the first line of a two-line paragraph reveals both its
@@ -5223,7 +5223,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_approved_heading_style_table() {
+    fn headings_render_at_the_reviewed_sizes_and_weights() {
         let expected = [
             (28., 34., FontWeight::BOLD, false, 24., 12.),
             (23., 29., FontWeight::BOLD, false, 20., 8.),
@@ -5270,7 +5270,7 @@ mod tests {
         assert_eq!(super::first_heading_space("body\n# Later"), 0.);
     }
     #[gpui_kit::test]
-    fn probe_density_and_footer_stay_within_the_window(cx: &mut TestAppContext) {
+    fn density_and_footer_stay_within_the_window(cx: &mut TestAppContext) {
         for (width, height, padding, column) in [
             (280., 160., 16., 248.),
             (419., 420., 16., 387.),
@@ -5306,7 +5306,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn probe_formatting_is_on_request_and_reachable_by_keyboard(cx: &mut TestAppContext) {
+    fn formatting_is_on_request_and_reachable_by_keyboard(cx: &mut TestAppContext) {
         let dir = dir("format-reachability");
         write_note(&dir, "new.md", "buy milk", 2_000);
         let (window, pad) = open(cx, dir.clone());
@@ -5348,7 +5348,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn probe_footer_notices_outrank_routine_saves_and_clear_on_change(cx: &mut TestAppContext) {
+    fn footer_notices_outrank_routine_saves_and_clear_on_change(cx: &mut TestAppContext) {
         let dir = dir("notice-priority");
         write_note(&dir, "new.md", "body", 2_000);
         let (window, pad) = open(cx, dir.clone());
@@ -5377,7 +5377,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn probe_narrow_format_panel_and_conflict_notice_fit(cx: &mut TestAppContext) {
+    fn narrow_format_panel_and_conflict_notice_fit(cx: &mut TestAppContext) {
         let dir = dir("narrow-panel-notice");
         write_note(&dir, "new.md", "body", 2_000);
         let (window, pad) = open_size(cx, dir.clone(), 280., 160.);
@@ -5402,14 +5402,14 @@ mod tests {
     }
 
     #[test]
-    fn probe_explicit_heading_choices_preserve_lists() {
+    fn explicit_heading_choices_preserve_lists() {
         assert_eq!(super::set_heading_line("## Title", 6), "###### Title");
         assert_eq!(super::set_heading_line("###### Title", 0), "Title");
         assert_eq!(super::set_heading_line("- [ ] task", 2), "- [ ] task");
     }
 
     #[gpui_kit::test]
-    fn probe_long_tokens_wrap_on_both_surfaces(cx: &mut TestAppContext) {
+    fn long_tokens_wrap_on_both_surfaces(cx: &mut TestAppContext) {
         let dir = dir("long-token-wrap");
         let body = "a".repeat(500);
         write_note(&dir, "new.md", &body, 2_000);
@@ -5442,7 +5442,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
     #[gpui_kit::test]
-    fn probe_every_formatting_action_accepts_keyboard_activation(cx: &mut TestAppContext) {
+    fn every_formatting_action_accepts_keyboard_activation(cx: &mut TestAppContext) {
         let dir = dir("all-format-keys");
         write_note(&dir, "new.md", "milk", 2_000);
         let (window, pad) = open(cx, dir.clone());

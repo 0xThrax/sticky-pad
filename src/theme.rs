@@ -22,18 +22,22 @@ pub const RULE: u32 = 0xd9_d0_b2;
 /// Warning ink for a failed save. A dark red that reads on [`PAPER`].
 pub const WARNING: u32 = 0x8f_30_2b;
 
+/// [`PAPER`] as a gpui color.
 pub fn paper() -> Hsla {
     rgb(PAPER).into()
 }
 
+/// [`INK`] as a gpui color.
 pub fn ink() -> Hsla {
     rgb(INK).into()
 }
 
+/// [`MUTED_INK`] as a gpui color.
 pub fn muted_ink() -> Hsla {
     rgb(MUTED_INK).into()
 }
 
+/// [`HIGHLIGHT`] as a gpui color.
 pub fn highlight() -> Hsla {
     rgb(HIGHLIGHT).into()
 }
@@ -43,10 +47,12 @@ pub fn code() -> Hsla {
     rgb(0xea_e3_c9).into()
 }
 
+/// [`RULE`] as a gpui color.
 pub fn rule() -> Hsla {
     rgb(RULE).into()
 }
 
+/// [`WARNING`] as a gpui color.
 pub fn warning() -> Hsla {
     rgb(WARNING).into()
 }

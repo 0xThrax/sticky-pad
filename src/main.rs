@@ -135,8 +135,10 @@ mod tests {
 
     #[test]
     fn second_instance_exits_zero() {
-        let path = std::env::temp_dir().join(format!("sticky-pad-lock-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = std::env::temp_dir().join(format!("sticky-pad-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sticky-pad.lock");
 
         let first = super::acquire_lock(&path).unwrap();
         assert!(first.is_some(), "first acquire should succeed");
@@ -148,6 +150,7 @@ mod tests {
         let third = super::acquire_lock(&path).unwrap();
         assert!(third.is_some(), "lock should free after drop");
 
-        let _ = std::fs::remove_file(&path);
+        drop(third);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
