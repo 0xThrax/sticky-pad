@@ -103,7 +103,7 @@ pub fn in_fence(source: &str, line_start: usize) -> bool {
 }
 
 /// Move an open-fence state (`Some(backtick count)`) past one line.
-fn step_fence(fence: &mut Option<usize>, text: &str) {
+pub(crate) fn step_fence(fence: &mut Option<usize>, text: &str) {
     match *fence {
         Some(len) => {
             if fence_close(text, len) {

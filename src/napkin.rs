@@ -12,6 +12,8 @@
 
 use std::ops::Range;
 
+use crate::markdown;
+
 /// A trimmed expression longer than this is refused. A line that long is prose
 /// or a paste, not a calculation someone is doing in a note.
 const MAX_EXPRESSION: usize = 256;
@@ -33,12 +35,19 @@ pub struct Answer {
 }
 
 /// Every line of `source` that is a pure arithmetic expression, in order.
+///
+/// A list item and a line in a code fence get no answer: `- 1200 + 300` is a
+/// bullet, not a subtraction, and code is not a calculation.
 pub fn answers(source: &str) -> Vec<Answer> {
     let mut out = Vec::new();
     let mut start = 0;
+    let mut fence = None;
     for line in source.split('\n') {
         let end = start + line.len();
-        if let Some((text, approx)) = evaluate(line) {
+        let in_code = fence.is_some();
+        markdown::step_fence(&mut fence, line);
+        let skip = in_code || fence.is_some() || markdown::list_prefix(line).is_some();
+        if !skip && let Some((text, approx)) = evaluate(line) {
             out.push(Answer {
                 line: start..end,
                 end,
@@ -60,7 +69,10 @@ pub fn answers(source: &str) -> Vec<Answer> {
 /// only operators all return `None`.
 pub fn evaluate(line: &str) -> Option<(String, bool)> {
     let expression = line.trim();
-    if expression.is_empty() || expression.len() > MAX_EXPRESSION || !contains_operation(expression)
+    if expression.is_empty()
+        || expression.len() > MAX_EXPRESSION
+        || !contains_operation(expression)
+        || has_unspaced_hyphen(expression)
     {
         return None;
     }
@@ -86,6 +98,16 @@ fn contains_operation(expression: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a `-` sits right between two digits, as in `2026-12-09` or
+/// `555-1234`. Those are dates and phone numbers, not subtractions, so the
+/// line gets no answer. `10 - 5` with spaces still works.
+fn has_unspaced_hyphen(expression: &str) -> bool {
+    let bytes = expression.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'-' && w[2].is_ascii_digit())
 }
 
 /// A recursive-descent parser over the characters of one line.
@@ -160,7 +182,7 @@ impl Parser {
             }
             Some('-') => {
                 self.pos += 1;
-                Some(self.unary()?.neg())
+                self.unary()?.neg()
             }
             _ => self.primary(),
         }
@@ -299,11 +321,12 @@ impl Rational {
         })
     }
 
-    fn neg(self) -> Self {
-        Self {
-            num: -self.num,
+    /// `None` when the numerator is `i128::MIN`, which has no positive twin.
+    fn neg(self) -> Option<Self> {
+        Some(Self {
+            num: self.num.checked_neg()?,
             den: self.den,
-        }
+        })
     }
 
     fn add(self, other: Self) -> Option<Self> {
@@ -504,6 +527,40 @@ fn group_str(digits: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_and_phone_numbers_get_no_answer() {
+        assert_eq!(evaluate("2026-12-09"), None);
+        assert_eq!(evaluate("555-1234"), None);
+        assert_eq!(
+            evaluate("10 - 5"),
+            Some(("5".into(), false)),
+            "spaced minus works"
+        );
+        assert_eq!(
+            evaluate("-5 + 3"),
+            Some(("-2".into(), false)),
+            "a leading sign works"
+        );
+    }
+
+    #[test]
+    fn list_items_and_fenced_lines_get_no_answer() {
+        let source = "- 1200 + 300\n1. 2 + 2\n```\n1 + 1\n```\n3 * 4";
+        let lines: Vec<&str> = answers(source)
+            .iter()
+            .map(|a| &source[a.line.clone()])
+            .collect();
+        assert_eq!(lines, vec!["3 * 4"]);
+    }
+
+    #[test]
+    fn negating_the_smallest_value_gives_no_answer() {
+        assert_eq!(
+            evaluate("-(-1 - 170141183460469231731687303715884105727)"),
+            None
+        );
+    }
 
     fn value(line: &str) -> Option<String> {
         evaluate(line).map(|(text, _)| text)

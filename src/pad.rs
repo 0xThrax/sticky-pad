@@ -1157,6 +1157,13 @@ impl Pad {
             let Some(bounds) = editor.range_to_bounds(&(answer.end..answer.end)) else {
                 continue;
             };
+            // The editor puts an offset above the view at the start of the
+            // first line it laid out, so the line start and end land on one
+            // point. A laid-out arithmetic line has text, so they differ.
+            let start = editor.range_to_bounds(&(answer.line.start..answer.line.start));
+            if start.is_none_or(|start| start.origin == bounds.origin) {
+                continue;
+            }
             labels.push(
                 h_flex()
                     .absolute()
@@ -2652,6 +2659,28 @@ mod tests {
         let path = pad.read_with(cx, |pad, _| pad.store.notes[pad.current].path.clone());
         let saved = fs::read_to_string(&path).unwrap();
         assert_eq!(saved, "1200 * 3 + 40");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_line_scrolled_out_of_view_gets_no_annotation(cx: &mut TestAppContext) {
+        let mut body = String::from("1200 * 3 + 40\n\n");
+        body.extend((1..=60).map(|i| format!("paragraph {i} of the note\n\n")));
+        let dir = dir("napkin-scrolled");
+        write_note(&dir, "note.md", &body, 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        let late = body.find("paragraph 55").unwrap();
+        select(&pad, late..late, cx);
+        draw(window, cx);
+        draw(window, cx);
+        let scrolled = pad.read_with(cx, |pad, cx| pad.editor.read(cx).scroll_offset().y);
+        assert!(scrolled < px(0.), "the editor is scrolled down");
+
+        let labels = pad.read_with(cx, |pad, cx| pad.napkin_labels(cx).len());
+        assert_eq!(labels, 0, "the first line is out of view");
 
         fs::remove_dir_all(&dir).unwrap();
     }

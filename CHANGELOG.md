@@ -5,6 +5,12 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- Arithmetic answers skip dates and phone numbers (`2026-12-09`,
+  `555-1234`), list items, and lines in a code fence. Write `10 - 5` with
+  spaces to subtract.
+- An answer for a line scrolled out of view is no longer drawn over the
+  first visible line.
+- A crafted arithmetic line can no longer overflow the negation.
 - A second press of a format key takes the markers off again, as the README
   says. Before, it added a second pair.
 - `Enter` at the start of a list item moves the item down. Before, it doubled
