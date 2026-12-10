@@ -188,9 +188,13 @@ pub(crate) fn blocks(source: &str) -> Vec<Range<usize>> {
 
 /// The backtick count of an opening code fence at the start of `text`, if any.
 /// A fence opens on three or more backticks after optional whitespace.
+///
+/// A backtick fence's info string cannot hold a backtick, as in CommonMark, so
+/// a line like ```` ```npm install``` ```` is inline code, not a fence.
 fn fence_open(text: &str) -> Option<usize> {
-    let ticks = text.trim_start().bytes().take_while(|b| *b == b'`').count();
-    (ticks >= 3).then_some(ticks)
+    let trimmed = text.trim_start();
+    let ticks = trimmed.bytes().take_while(|b| *b == b'`').count();
+    (ticks >= 3 && !trimmed[ticks..].contains('`')).then_some(ticks)
 }
 
 /// Whether `text` closes a fence opened with `open` backticks: at least as many
@@ -524,6 +528,20 @@ mod tests {
 
     fn markers_of(source: &str) -> Vec<Range<usize>> {
         parse(source).markers
+    }
+
+    #[test]
+    fn a_backtick_line_with_a_closing_run_is_inline_code_not_a_fence() {
+        let source = "```npm install```\n- **buy milk**\n";
+        assert!(!in_fence(source, source.find("- ").unwrap()));
+        assert!(
+            marks_of(source).iter().any(|(_, mark)| *mark == Mark::Bold),
+            "the next line still gets its bold"
+        );
+        assert!(
+            in_fence("```rust\nlet x = 1;\n", 8),
+            "a real fence still opens"
+        );
     }
 
     #[test]

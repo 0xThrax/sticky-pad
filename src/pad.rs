@@ -1436,9 +1436,9 @@ impl AtRestDisplay {
 /// The rendered-text ranges to paint with the highlight background.
 ///
 /// `body` is the editor buffer, `parsed` its marks, and `rendered` the text the
-/// at-rest view actually shows. Each highlight run's content is looked up in
-/// `rendered` from a forward cursor, so identical runs map to the occurrences in
-/// document order. A run whose rendered form cannot be found (an entity or
+/// at-rest view actually shows. A run whose text also appears earlier is
+/// matched by count: the third `he` in the body without markers is the third
+/// `he` in `rendered`. A forward cursor keeps the runs in document order. A run whose rendered form cannot be found (an entity or
 /// escape the search does not reproduce) is skipped rather than mis-painted.
 fn at_rest_highlight_ranges(body: &str, parsed: &Parsed, rendered: &str) -> Vec<Range<usize>> {
     let mut spans: Vec<Range<usize>> = parsed
@@ -1448,6 +1448,32 @@ fn at_rest_highlight_ranges(body: &str, parsed: &Parsed, rendered: &str) -> Vec<
         .map(|(span, _)| span.clone())
         .collect();
     spans.sort_by_key(|span| span.start);
+
+    // The body without its markers, and where each body offset lands in it.
+    // That text reads like the rendered text, so the n-th match of a run there
+    // is the n-th match in the rendered text too.
+    let mut markers: Vec<&Range<usize>> = parsed.markers.iter().collect();
+    markers.sort_by_key(|marker| marker.start);
+    let mut clean_body = String::with_capacity(body.len());
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for marker in markers {
+        if marker.start > at && body.is_char_boundary(marker.start) {
+            kept.push((at, clean_body.len()));
+            clean_body.push_str(&body[at..marker.start]);
+        }
+        at = at.max(marker.end);
+    }
+    if at < body.len() {
+        kept.push((at, clean_body.len()));
+        clean_body.push_str(&body[at..]);
+    }
+    let clean_offset = |offset: usize| {
+        kept.iter()
+            .rev()
+            .find(|(from, _)| *from <= offset)
+            .map_or(0, |(from, to)| to + (offset - from))
+    };
 
     let mut ranges = Vec::new();
     let mut cursor = 0;
@@ -1479,8 +1505,20 @@ fn at_rest_highlight_ranges(body: &str, parsed: &Parsed, rendered: &str) -> Vec<
             if candidate.is_empty() {
                 continue;
             }
-            if let Some(pos) = rendered[cursor..].find(candidate) {
-                let start = cursor + pos;
+            // Skip the matches of the same text that come before this run, so
+            // `the ==he==` paints the second `he`, not the one in `the`.
+            let before = clean_offset(span.start);
+            let earlier = clean_body
+                .match_indices(candidate)
+                .take_while(|(ix, _)| *ix < before)
+                .count();
+            let found = rendered
+                .match_indices(candidate)
+                .map(|(ix, _)| ix)
+                .nth(earlier)
+                .filter(|ix| *ix >= cursor)
+                .or_else(|| rendered[cursor..].find(candidate).map(|pos| cursor + pos));
+            if let Some(start) = found {
                 ranges.push(start..start + candidate.len());
                 cursor = start + candidate.len();
                 break;
@@ -5122,6 +5160,25 @@ mod tests {
         assert_eq!(ranges, vec![2..4, 11..14]);
         assert_eq!(&rendered[2..4], "hi");
         assert_eq!(&rendered[11..14], "two");
+    }
+
+    #[test]
+    fn a_highlight_is_painted_where_it_is_not_at_an_earlier_match() {
+        let body = "the ==he==\n";
+        let parsed = markdown::parse(body);
+        let rendered = "the he\n";
+        assert_eq!(
+            at_rest_highlight_ranges(body, &parsed, rendered),
+            vec![4..6]
+        );
+
+        let body = "he said ==he== went\n";
+        let parsed = markdown::parse(body);
+        let rendered = "he said he went\n";
+        assert_eq!(
+            at_rest_highlight_ranges(body, &parsed, rendered),
+            vec![8..10]
+        );
     }
 
     #[test]

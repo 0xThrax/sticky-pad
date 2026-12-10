@@ -5,6 +5,10 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- A highlight in the at-rest view is painted on its own words. Before, `the
+  ==he==` painted the `he` inside `the`.
+- A line like ```` ```npm install``` ```` is inline code. Before, the editor
+  read it as an open code fence and lost the styling for the rest of the note.
 - Arithmetic answers skip dates and phone numbers (`2026-12-09`,
   `555-1234`), list items, and lines in a code fence. Write `10 - 5` with
   spaces to subtract.
