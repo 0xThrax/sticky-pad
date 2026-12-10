@@ -20,7 +20,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
-      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -38,27 +37,11 @@ jobs:
             exit 1
           fi
 
-      # GitHub's arm64 runners are free for public repositories. A private
-      # repository builds x86_64 only.
-      - name: Choose targets
-        id: targets
-        env:
-          PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          x86='{"arch":"x86_64","runner":"ubuntu-24.04"}'
-          arm='{"arch":"aarch64","runner":"ubuntu-24.04-arm"}'
-          if [ "$PRIVATE" = true ]; then
-            echo "matrix={\"include\":[$x86]}" >>"$GITHUB_OUTPUT"
-          else
-            echo "matrix={\"include\":[$x86,$arm]}" >>"$GITHUB_OUTPUT"
-          fi
-
+  # x86_64 only. An aarch64 archive returns once its build is tested.
   build:
-    name: Build ${{ matrix.arch }}
+    name: Build x86_64
     needs: plan
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -81,11 +64,11 @@ jobs:
           readelf -d target/release/sticky-pad | grep NEEDED
 
       - name: Pack
-        run: packaging/release-tarball.sh "${{ matrix.arch }}"
+        run: packaging/release-tarball.sh x86_64
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sticky-pad-${{ matrix.arch }}
+          name: sticky-pad-x86_64
           path: dist/*.tar.gz
           if-no-files-found: error
 
