@@ -5,6 +5,8 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- Dependencies are updated past 4 RustSec advisories (`url`, `serde_json`)
+  and 5 yanked crates.
 - Release archives are built for x86_64 only. An aarch64 archive returns
   once its build is tested. The source package still builds on aarch64.
 - A highlight in the at-rest view is painted on its own words. Before, `the

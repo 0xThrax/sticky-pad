@@ -1,5 +1,5 @@
-# Run every check: format, lint, tests, and shell scripts.
-check: fmt clippy test shellcheck
+# Run every check: format, lint, tests, shell scripts, and dependencies.
+check: fmt clippy test shellcheck deny
 
 fmt:
     cargo fmt --all --check
@@ -12,3 +12,8 @@ test:
 
 shellcheck:
     shellcheck bin/sticky-pad-toggle packaging/release-tarball.sh packaging/aur/update.sh
+
+# Known vulnerabilities, licenses, and sources of dependencies (deny.toml).
+# Install: cargo install --locked cargo-deny
+deny:
+    cargo deny --locked check advisories licenses bans sources
