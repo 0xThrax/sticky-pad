@@ -5,6 +5,10 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- The AUR packages list `uwsm` as optional. Without it, `sticky-pad-toggle`
+  starts the pad directly.
+- The release archive and the AUR packages include `docs/`, so the links in
+  the README work.
 - The pad no longer moves notes from the old `tack` directory, and it no
   longer reads `TACK_DIR`. Use `STICKY_PAD_DIR` to set the notes directory.
 - Dependencies are updated past 4 RustSec advisories (`url`, `serde_json`)

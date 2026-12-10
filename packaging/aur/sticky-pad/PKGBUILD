@@ -11,8 +11,9 @@ depends=(
   glibc libgcc bash
   libxcb libxkbcommon libxkbcommon-x11
   wayland vulkan-icd-loader vulkan-driver libglvnd
-  hyprland jq uwsm
+  hyprland jq
 )
+optdepends=('uwsm: start the pad as a session app')
 makedepends=(rust git fontconfig)
 # makepkg's lto option builds wayland-sys's C shim as GCC LTO bitcode, which
 # Rust's linker cannot read. The release profile in Cargo.toml already does
@@ -40,4 +41,5 @@ package() {
   install -Dm755 bin/sticky-pad-toggle -t "$pkgdir/usr/bin/"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm644 README.md CHANGELOG.md contrib/hypr.lua -t "$pkgdir/usr/share/doc/$pkgname/"
+  cp -r docs "$pkgdir/usr/share/doc/$pkgname/"
 }

@@ -17,7 +17,7 @@ pkgbase = sticky-pad-bin
 	depends = libglvnd
 	depends = hyprland
 	depends = jq
-	depends = uwsm
+	optdepends = uwsm: start the pad as a session app
 	provides = sticky-pad=0.1.0
 	conflicts = sticky-pad
 	options = !strip

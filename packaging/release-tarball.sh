@@ -5,6 +5,7 @@
 #   dist/sticky-pad-<version>-<arch>-linux.tar.gz
 #     sticky-pad-<version>-<arch>-linux/
 #       sticky-pad  sticky-pad-toggle  LICENSE  README.md  CHANGELOG.md  hypr.lua
+#       docs/   the pages and images that README.md links to
 #
 # The version comes from Cargo.toml, the only place it is written.
 # usage: packaging/release-tarball.sh [arch]   (default: uname -m)
@@ -28,6 +29,7 @@ install -m755 "$binary" "$stage/sticky-pad"
 install -m755 bin/sticky-pad-toggle "$stage/sticky-pad-toggle"
 install -m644 LICENSE README.md CHANGELOG.md "$stage/"
 install -m644 contrib/hypr.lua "$stage/hypr.lua"
+cp -r docs "$stage/docs"
 
 # Fixed owner, order, and timestamps, so the archive depends only on its files.
 mtime="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"

@@ -13,8 +13,9 @@ depends=(
   glibc libgcc bash
   libxcb libxkbcommon libxkbcommon-x11
   wayland vulkan-icd-loader vulkan-driver libglvnd
-  hyprland jq uwsm
+  hyprland jq
 )
+optdepends=('uwsm: start the pad as a session app')
 provides=("$_pkgname=$pkgver")
 conflicts=("$_pkgname")
 # The release binary is already stripped.
@@ -27,4 +28,5 @@ package() {
   install -Dm755 sticky-pad sticky-pad-toggle -t "$pkgdir/usr/bin/"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm644 README.md CHANGELOG.md hypr.lua -t "$pkgdir/usr/share/doc/$pkgname/"
+  cp -r docs "$pkgdir/usr/share/doc/$pkgname/"
 }
