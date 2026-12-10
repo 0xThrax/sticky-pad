@@ -30,7 +30,7 @@ use gpui_kit::*;
 use crate::hide;
 use crate::markdown::{self, Mark, Parsed};
 use crate::napkin;
-use crate::store::{Note, Store, conflict_name, unused_path, unused_path_except};
+use crate::store::{Note, Store, conflict_name, unused_path_except, write_copy};
 use crate::theme;
 
 actions!(
@@ -567,12 +567,14 @@ impl Pad {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let target = unused_path(&self.store.dir, &conflict_name(&name));
-        if let Err(err) = fs::write(&target, text) {
-            self.save_state = SaveState::Failed(err.to_string());
-            cx.notify();
-            return false;
-        }
+        let target = match write_copy(&self.store.dir, &conflict_name(&name), text.as_bytes()) {
+            Ok(target) => target,
+            Err(err) => {
+                self.save_state = SaveState::Failed(err.to_string());
+                cx.notify();
+                return false;
+            }
+        };
         let saved = target
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -594,9 +596,8 @@ impl Pad {
         else {
             return false;
         };
-        let target = unused_path(&self.store.dir, &conflict_name(&name));
-        let saved = match fs::write(&target, disk_body) {
-            Ok(()) => target
+        let saved = match write_copy(&self.store.dir, &conflict_name(&name), disk_body.as_bytes()) {
+            Ok(target) => target
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),

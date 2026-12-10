@@ -5,6 +5,11 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- A symbolic link in the notes folder is no longer listed as a note, and no
+  save or conflict copy writes through a link. A synced folder can hold links
+  that point outside it.
+- A save keeps the note file's permissions. Before, each save reset them to
+  the default.
 - An autosave no longer overwrites a change that another program or
   Syncthing made while the pad was focused. The pad keeps the other version
   as `<name>.conflict.md` and says so in the footer.

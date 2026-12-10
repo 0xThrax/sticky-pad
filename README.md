@@ -138,6 +138,10 @@ If a save fails, for example because the disk is full, the footer says
 `Not saved` and why. The pad then stays on the note: `Ctrl+N`, `Ctrl+PageUp`,
 `Ctrl+PageDown`, `Ctrl+Shift+T`, and `Ctrl+Q` do nothing until a save works.
 
+A symbolic link is not a note, even when it points at a `.md` file. The pad
+does not list it and never writes through it. A save keeps the file's
+permissions.
+
 A `.md` file that is not UTF-8 text is not a note. The pad does not list it and
 never writes it, and the footer names it once. If a note you have open changes
 into such a file, the pad drops it and saves your unsaved text beside it as

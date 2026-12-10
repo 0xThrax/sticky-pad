@@ -2,10 +2,13 @@
 //!
 //! There is no index file and no database. Order is file mtime, newest first.
 //! Saves are atomic: write a hidden `.name.tmp`, then rename over the note.
+//!
+//! A symbolic link is never a note, and no write follows a link. A synced
+//! folder can hold links that point outside it.
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -71,7 +74,7 @@ impl Store {
                 continue;
             }
             let path = entry.path();
-            if path.extension().is_some_and(|e| e == "md") && path.is_file() {
+            if path.extension().is_some_and(|e| e == "md") && is_plain_file(&entry) {
                 let Ok(body) = fs::read_to_string(&path) else {
                     unreadable.insert(name.to_string());
                     continue;
@@ -122,7 +125,7 @@ impl Store {
                     continue;
                 }
                 let path = entry.path();
-                if !path.extension().is_some_and(|e| e == "md") || !path.is_file() {
+                if !path.extension().is_some_and(|e| e == "md") || !is_plain_file(&entry) {
                     continue;
                 }
                 if self.notes.iter().any(|n| n.path == path) {
@@ -226,18 +229,33 @@ impl Store {
         // Another program, or a sync tool, can change the file while the pad
         // stays focused. Keep that version beside the note before the write.
         let mut copy = None;
-        if let Ok(on_disk) = fs::metadata(&note.path).and_then(|m| m.modified())
+        let old = fs::symlink_metadata(&note.path)
+            .ok()
+            .filter(|m| m.is_file());
+        if let Some(on_disk) = old.as_ref().and_then(|m| m.modified().ok())
             && on_disk != note.modified
         {
             let disk = fs::read(&note.path)?;
             if disk != note.body.as_bytes() && disk != body.as_bytes() {
-                let target = unused_path(&self.dir, &conflict_name(&name));
-                fs::write(&target, &disk)?;
-                copy = Some(target);
+                copy = Some(write_copy(&self.dir, &conflict_name(&name), &disk)?);
             }
         }
         let tmp = self.dir.join(format!(".{name}.tmp"));
-        fs::write(&tmp, body)?;
+        // A leftover temp file, or a link put there, goes first, so the
+        // write below never follows it.
+        match fs::remove_file(&tmp) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Some(old) = &old {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(body.as_bytes())?;
+        drop(file);
         fs::rename(&tmp, &note.path)?;
         note.body = body.to_string();
         // The file's own mtime, not `now`, so a later `refresh` does not read
@@ -340,6 +358,38 @@ impl Store {
 
 /// Whether `name` is a conflict copy beside a note: one the pad wrote, or one
 /// Syncthing wrote.
+/// Whether a directory entry is a regular file. A link is not, even when it
+/// points at one.
+fn is_plain_file(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|t| t.is_file())
+}
+
+/// Write `bytes` to a new file in `dir` named from `name` by [`unused_path`],
+/// and return its path. The write never follows or replaces an existing path,
+/// a link included.
+pub(crate) fn write_copy(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    // Another program can take the free name first. Try again a few times.
+    for _ in 0..16 {
+        let path = unused_path(dir, name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free name for {name}"),
+    ))
+}
+
 fn is_conflict_name(name: &str) -> bool {
     is_pad_conflict_name(name) || is_sync_conflict_name(name)
 }
@@ -386,7 +436,8 @@ pub(crate) fn unused_path(dir: &Path, name: &str) -> PathBuf {
 /// Like [`unused_path`], but a path for which `held` returns true is taken too,
 /// even with no file on disk. For a name that a note holds before its first save.
 pub(crate) fn unused_path_except(dir: &Path, name: &str, held: impl Fn(&Path) -> bool) -> PathBuf {
-    let free = |path: &Path| !path.exists() && !held(path);
+    // `symlink_metadata`, not `exists`: a dangling link takes a name too.
+    let free = |path: &Path| fs::symlink_metadata(path).is_err() && !held(path);
     let first = dir.join(name);
     if free(&first) {
         return first;
@@ -855,6 +906,74 @@ mod tests {
 
         let store = Store::open(dir.clone()).unwrap();
         assert_eq!(store.notes.len(), 1);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_linked_md_file_is_not_a_note() {
+        let dir = temp_dir("link-note");
+        let outside = temp_dir("link-note-outside");
+        fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.md")).unwrap();
+        fs::write(dir.join("real.md"), "real\n").unwrap();
+
+        let mut store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.notes.len(), 1, "open skips the link");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("later.md")).unwrap();
+        let changes = store.refresh();
+        assert!(changes.added.is_empty(), "refresh skips the link");
+        assert_eq!(store.notes.len(), 1);
+
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn save_never_writes_through_a_planted_link() {
+        let dir = temp_dir("planted");
+        let outside = temp_dir("planted-outside");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        store.save(ix, "first\n").unwrap();
+        let path = store.notes[ix].path.clone();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let stem = name.trim_end_matches(".md").to_string();
+
+        // Dangling links where the temp file and the conflict copy go.
+        let tmp_target = outside.join("tmp-target");
+        let copy_target = outside.join("copy-target");
+        std::os::unix::fs::symlink(&tmp_target, dir.join(format!(".{name}.tmp"))).unwrap();
+        std::os::unix::fs::symlink(&copy_target, dir.join(format!("{stem}.conflict.md"))).unwrap();
+        fs::write(&path, "outside\n").unwrap();
+        set_mtime(&path, 1_000);
+
+        let copy = store.save(ix, "pad\n").unwrap().unwrap();
+
+        assert!(!tmp_target.exists(), "the save wrote through the temp link");
+        assert!(!copy_target.exists(), "the copy wrote through the link");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "outside\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pad\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("mode");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        store.save(ix, "first\n").unwrap();
+        let path = store.notes[ix].path.clone();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        store.notes[ix].modified = file_mtime(&path, UNIX_EPOCH);
+
+        store.save(ix, "second\n").unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
 
         fs::remove_dir_all(&dir).unwrap();
     }
