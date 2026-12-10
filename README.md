@@ -148,8 +148,11 @@ it reloads a changed note, picks up new `.md` files, and drops notes with text
 whose file is gone. The list is then newest first again, and the note you have open stays
 open. If the pad and another program both changed the same note, the pad keeps
 its own text, writes the other version beside it as `<name>.conflict.md`, and
-says so in the footer. If you had unsaved text in a note whose file is gone,
-the pad saves that text again and says so.
+says so in the footer. This also applies while the pad is focused: before
+each save, the pad checks if the file changed since it last read or wrote it.
+A second copy for the same note is named `<name>.conflict-2.md`, and so on.
+If you had unsaved text in a note whose file is gone, the pad saves that text
+again and says so.
 
 ## Sync between machines
 

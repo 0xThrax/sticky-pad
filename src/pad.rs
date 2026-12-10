@@ -10,7 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use gpui_kit::*;
 use crate::hide;
 use crate::markdown::{self, Mark, Parsed};
 use crate::napkin;
-use crate::store::{Note, Store, unused_path, unused_path_except};
+use crate::store::{Note, Store, conflict_name, unused_path, unused_path_except};
 use crate::theme;
 
 actions!(
@@ -533,7 +533,7 @@ impl Pad {
             } else if ix == self.current && pad_changed {
                 // The store's copy differs from the editor, so this writes.
                 match self.store.save(ix, editor_text) {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.notice = Some("Deleted elsewhere. Current text saved again.".into())
                     }
                     Err(err) => self.save_state = SaveState::Failed(err.to_string()),
@@ -648,11 +648,26 @@ impl Pad {
     fn persist(&mut self, cx: &App) -> Result<(), String> {
         if self.store.notes.get(self.current).is_some() {
             let body = self.editor.read(cx).value().to_string();
-            self.store
+            let copy = self
+                .store
                 .save(self.current, &body)
                 .map_err(|err| err.to_string())?;
+            self.note_outside_copy(copy);
         }
         Ok(())
+    }
+
+    /// Tell the user where a save kept a version that changed outside the pad.
+    fn note_outside_copy(&mut self, copy: Option<PathBuf>) {
+        if let Some(copy) = copy {
+            let saved = copy
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            self.notice = Some(format!(
+                "Changed elsewhere. Outside version saved as {saved}. Current text kept."
+            ));
+        }
     }
 
     /// Save the current note, then prune it when blank. Keeps `current` valid.
@@ -667,9 +682,12 @@ impl Pad {
         let ix = self.current.min(self.store.notes.len() - 1);
         self.current = ix;
         let body = self.editor.read(cx).value().to_string();
-        if let Err(err) = self.store.save(ix, &body) {
-            self.save_state = SaveState::Failed(err.to_string());
-            return Flush::Failed;
+        match self.store.save(ix, &body) {
+            Ok(copy) => self.note_outside_copy(copy),
+            Err(err) => {
+                self.save_state = SaveState::Failed(err.to_string());
+                return Flush::Failed;
+            }
         }
         if matches!(self.save_state, SaveState::Failed(_)) {
             self.save_state = SaveState::Saved;
@@ -1759,14 +1777,6 @@ fn outdent_line(line: &str) -> String {
         .or_else(|| line.strip_prefix(' '))
         .unwrap_or(line)
         .to_string()
-}
-
-/// The conflict-copy name for a note file: `new.md` -> `new.conflict.md`.
-fn conflict_name(name: &str) -> String {
-    match Path::new(name).file_stem() {
-        Some(stem) => format!("{}.conflict.md", stem.to_string_lossy()),
-        None => format!("{name}.conflict.md"),
-    }
 }
 
 /// `range` brought inside `text` and onto character boundaries.
@@ -3034,6 +3044,32 @@ mod tests {
             .iter()
             .find(|p| fs::read_to_string(p).is_ok_and(|b| b == "new body\n"));
         assert!(restored.is_some(), "the restored file is gone: {paths:?}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_autosave_keeps_a_sync_update_made_while_focused(cx: &mut TestAppContext) {
+        let dir = dir("sync-focused");
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        type_text(window, "typed", cx);
+        // Syncthing writes the other machine's edit; the pad keeps focus.
+        write_note(&dir, "new.md", "other machine\n", 3_000);
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        assert_eq!(value(&pad, cx), "new body\ntyped");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\ntyped"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("new.conflict.md")).unwrap(),
+            "other machine\n"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }

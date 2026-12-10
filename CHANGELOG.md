@@ -5,6 +5,10 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- An autosave no longer overwrites a change that another program or
+  Syncthing made while the pad was focused. The pad keeps the other version
+  as `<name>.conflict.md` and says so in the footer.
+- A second conflict copy, `<name>.conflict-2.md`, no longer shows as a note.
 - `Ctrl+Shift+D` on a blank note that was never saved no longer takes the
   place of the note you trashed before it, so `Ctrl+Shift+T` still restores
   that note.

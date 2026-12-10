@@ -204,15 +204,18 @@ impl Store {
 
     /// Atomically write `body` to note `ix`. A no-op when unchanged, and it
     /// does not create a file for a blank note that has none yet.
-    pub fn save(&mut self, ix: usize, body: &str) -> io::Result<()> {
+    ///
+    /// When the file changed on disk since the pad last read or wrote it, the
+    /// disk version first goes to a conflict copy, whose path is returned.
+    pub fn save(&mut self, ix: usize, body: &str) -> io::Result<Option<PathBuf>> {
         let note = &mut self.notes[ix];
         if note.body == body {
-            return Ok(());
+            return Ok(None);
         }
         if body.trim().is_empty() && !note.path.exists() {
             note.body = body.to_string();
             note.modified = SystemTime::now();
-            return Ok(());
+            return Ok(None);
         }
         let name = note
             .path
@@ -220,6 +223,19 @@ impl Store {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        // Another program, or a sync tool, can change the file while the pad
+        // stays focused. Keep that version beside the note before the write.
+        let mut copy = None;
+        if let Ok(on_disk) = fs::metadata(&note.path).and_then(|m| m.modified())
+            && on_disk != note.modified
+        {
+            let disk = fs::read(&note.path)?;
+            if disk != note.body.as_bytes() && disk != body.as_bytes() {
+                let target = unused_path(&self.dir, &conflict_name(&name));
+                fs::write(&target, &disk)?;
+                copy = Some(target);
+            }
+        }
         let tmp = self.dir.join(format!(".{name}.tmp"));
         fs::write(&tmp, body)?;
         fs::rename(&tmp, &note.path)?;
@@ -227,7 +243,7 @@ impl Store {
         // The file's own mtime, not `now`, so a later `refresh` does not read
         // the pad's own save back as an outside change.
         note.modified = file_mtime(&note.path, SystemTime::now());
-        Ok(())
+        Ok(copy)
     }
 
     /// Sort the notes newest first by mtime, and return the new index of the
@@ -325,7 +341,28 @@ impl Store {
 /// Whether `name` is a conflict copy beside a note: one the pad wrote, or one
 /// Syncthing wrote.
 fn is_conflict_name(name: &str) -> bool {
-    name.ends_with(".conflict.md") || is_sync_conflict_name(name)
+    is_pad_conflict_name(name) || is_sync_conflict_name(name)
+}
+
+/// Whether `name` is a conflict copy that the pad wrote: `<stem>.conflict.md`,
+/// or `<stem>.conflict-<n>.md` when that name was taken.
+fn is_pad_conflict_name(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".md") else {
+        return false;
+    };
+    if rest.ends_with(".conflict") {
+        return true;
+    }
+    rest.rsplit_once(".conflict-")
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The name of the conflict copy for note file `name`: `<stem>.conflict.md`.
+pub(crate) fn conflict_name(name: &str) -> String {
+    match Path::new(name).file_stem() {
+        Some(stem) => format!("{}.conflict.md", stem.to_string_lossy()),
+        None => format!("{name}.conflict.md"),
+    }
 }
 
 /// Whether `name` is a Syncthing conflict copy:
@@ -784,8 +821,51 @@ mod tests {
     }
 
     #[test]
+    fn save_keeps_an_outside_change_as_a_conflict_copy() {
+        let dir = temp_dir("save-outside");
+        let mut store = Store::open(dir.clone()).unwrap();
+        let ix = store.create();
+        store.save(ix, "first\n").unwrap();
+        let path = store.notes[ix].path.clone();
+
+        // Another program, or Syncthing, replaces the file while the pad runs.
+        fs::write(&path, "outside\n").unwrap();
+        set_mtime(&path, 1_000);
+        let copy = store.save(ix, "pad\n").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pad\n");
+        let copy = copy.expect("the outside version has a copy");
+        assert!(is_conflict_name(
+            &copy.file_name().unwrap().to_string_lossy()
+        ));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "outside\n");
+
+        // The pad's own save is not an outside change the next time.
+        assert_eq!(store.save(ix, "pad again\n").unwrap(), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_conflict_copy_is_not_listed_as_a_note() {
+        let dir = temp_dir("conflict-2");
+        fs::write(dir.join("new.md"), "note\n").unwrap();
+        fs::write(dir.join("new.conflict.md"), "one\n").unwrap();
+        fs::write(dir.join("new.conflict-2.md"), "two\n").unwrap();
+
+        let store = Store::open(dir.clone()).unwrap();
+        assert_eq!(store.notes.len(), 1);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn is_conflict_name_matches_both_kinds_of_copy() {
         assert!(is_conflict_name("new.conflict.md"));
+        assert!(is_conflict_name("new.conflict-2.md"));
+        assert!(is_conflict_name("new.conflict-13.md"));
+        assert!(!is_conflict_name("new.conflict-.md"));
+        assert!(!is_conflict_name("new.conflict-x.md"));
         assert!(is_conflict_name(
             "new.sync-conflict-20261207-183012-ABCDEF1.md"
         ));
