@@ -25,12 +25,7 @@ Coding standards: CODING_STANDARDS.md. /code-review checks them.
 
 Design and brand (local sessions only): ~/Projects/dojo/memory/topics/design.md.
 
-## Agent skills
+## Issues and domain docs
 
-### Issue tracker
-
-Issues live in the GitHub Issues of this repo. See `docs/agents/issue-tracker.md`.
-
-### Domain docs
-
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+- Issues live in the GitHub Issues of this repo. Use the `gh` CLI.
+- Domain terms are in `GLOSSARY.md`. Decisions are in `docs/adr/`.

@@ -23,7 +23,7 @@ fn main() {
     // unused EGL vendor stack. See `gpu` for why this has to be first.
     let egl_hidden = gpu::hide_unused_egl_vendors();
 
-    let dir = notes_dir();
+    let dir = paths::notes_dir();
     let lock_path = paths::lock_path();
     let _lock = match acquire_lock(&lock_path) {
         Ok(Some(file)) => file,
@@ -98,28 +98,6 @@ fn gl_restart() -> Command {
         .env(gpu::GL_ENV, "1")
         .env_remove(gpu::EGL_VENDOR_FILES_ENV);
     cmd
-}
-
-/// The notes directory, carrying the pre-rename `tack` notes over on first run.
-///
-/// An explicit `STICKY_PAD_DIR` or legacy `TACK_DIR` is the operator's choice of
-/// location, so neither is moved.
-fn notes_dir() -> PathBuf {
-    let dir = paths::notes_dir();
-    if std::env::var_os("STICKY_PAD_DIR").is_some_and(|d| !d.is_empty())
-        || std::env::var_os("TACK_DIR").is_some_and(|d| !d.is_empty())
-    {
-        return dir;
-    }
-    let legacy = paths::legacy_notes_dir();
-    match paths::migrate_notes(&legacy, &dir) {
-        Ok(migration) if migration.moved() => {
-            eprintln!("sticky-pad: moved notes from {}", legacy.display());
-        }
-        Ok(_) => {}
-        Err(err) => eprintln!("sticky-pad: could not move {}: {err}", legacy.display()),
-    }
-    dir
 }
 
 /// Try to take the single-instance lock. `Some(file)` means acquired; `None`

@@ -17,19 +17,18 @@ config.
 
 ## Install
 
-> **Not published yet.** The AUR packages and the Omarchy plugin below are
-> built and tested, but they are not public. Publishing them needs this
+> **Not published yet.** The AUR packages below are built and tested, but
+> they are not public. Publishing them needs this
 > repository to be public, and that decision is still open. Until then,
 > install [from source](#from-source).
 
 ### Omarchy
 
-Install the app, then add the Omarchy plugin that binds `SUPER+N` and starts the
-pad hidden at login:
+Install the app from the AUR, then add the lines in
+[Hyprland setup](#hyprland-setup):
 
 ```sh
 omarchy-pkg-aur-add sticky-pad-bin
-omarchy plugin add https://github.com/0xThrax/omarchy-sticky-pad --enable
 ```
 
 ### Arch Linux (AUR)
@@ -39,8 +38,8 @@ omarchy plugin add https://github.com/0xThrax/omarchy-sticky-pad --enable
 | [`sticky-pad-bin`](https://aur.archlinux.org/packages/sticky-pad-bin) | The prebuilt binary from the GitHub release. Installs in seconds. |
 | [`sticky-pad`](https://aur.archlinux.org/packages/sticky-pad) | The same app built from source. It compiles 688 crates, which takes several minutes and about 1.8 GB of disk space. |
 
-Both install `sticky-pad` and `sticky-pad-toggle` into `/usr/bin`. Without the
-Omarchy plugin, add the Hyprland lines in [Hyprland setup](#hyprland-setup).
+Both install `sticky-pad` and `sticky-pad-toggle` into `/usr/bin`. Then add the
+Hyprland lines in [Hyprland setup](#hyprland-setup).
 
 ### From source
 
@@ -62,8 +61,7 @@ make sure `~/.local/bin` is on it.
 
 ## Hyprland setup
 
-The Omarchy plugin does this for you. For any other Hyprland setup, add the
-lines from [`contrib/hypr.lua`](contrib/hypr.lua) to your Lua config:
+Add the lines from [`contrib/hypr.lua`](contrib/hypr.lua) to your Lua config:
 
 ```lua
 o.bind("SUPER + N", "Sticky Pad", "sticky-pad-toggle")
@@ -273,8 +271,7 @@ If the pad shows no window or renders wrongly, start it with `STICKY_PAD_GL=1`.
 
 Measured on 2026-10-14 on one laptop (AMD Radeon 680M, Hyprland 0.56.2). The
 pad was the v0.1.0 release archive, built on Ubuntu 24.04 by the release
-recipe and installed as `sticky-pad-bin`. It was started through `uwsm-app`, the way the
-Omarchy plugin starts it, and measured hidden, 5 seconds after start:
+recipe and installed as `sticky-pad-bin`. It was started through `uwsm-app` and measured hidden, 5 seconds after start:
 
 | | Default | `STICKY_PAD_GL=1` |
 |---|---|---|
@@ -311,14 +308,6 @@ give different numbers.
 - **One pad.** There is one window and no search.
 - **Sync is not built in.** Sync goes through Syncthing, so it needs both
   machines on at the same time. See [Sync between machines](#sync-between-machines).
-
-## Upgrading from Tack
-
-Sticky Pad was first called Tack. On its first start, Sticky Pad moves
-`$XDG_DATA_HOME/tack/notes` to `$XDG_DATA_HOME/sticky-pad/notes`, every byte
-including `.trash/`. It skips the move when `STICKY_PAD_DIR` or the old
-`TACK_DIR` is set, or when the new directory already has notes. Remove the old
-`tack` binding, window rule, and autostart line from your Hyprland config.
 
 ## Contributing
 

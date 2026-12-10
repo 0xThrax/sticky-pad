@@ -2,8 +2,7 @@
 
 The unit tests cover the editor, Markdown, notes on disk, and the toggle's
 helpers. These checks cover what only a real Hyprland session shows. Run them
-after installing a build and setting up the shortcut, either with the Omarchy
-plugin or with `contrib/hypr.lua`.
+after installing a build and setting up the shortcut with `contrib/hypr.lua`.
 
 1. With the pad not running, press `SUPER+N`. The pad appears within about a
    second and accepts typing without a click.

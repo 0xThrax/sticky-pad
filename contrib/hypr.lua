@@ -1,8 +1,6 @@
--- Sticky Pad: Hyprland snippets for a setup without the Omarchy plugin.
+-- Sticky Pad: Hyprland snippets for the Lua config.
 --
--- The Omarchy plugin does all of this for you at runtime. Use this file only
--- when you run Hyprland's Lua config without that plugin. Add the lines to your
--- config (on Omarchy: ~/.config/hypr/bindings.lua and autostart.lua), then run
+-- Add the lines to your config (on Omarchy: ~/.config/hypr/bindings.lua and autostart.lua), then run
 -- `hyprctl reload`.
 
 -- Toggle the pad. SUPER + N is free in Omarchy's default bindings.

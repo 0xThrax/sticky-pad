@@ -28,12 +28,12 @@ src/main.rs         single-instance lock, notes directory, window options
 src/pad.rs          the pad: editor, at-rest view, format panel, autosave, hide
 src/markdown.rs     the Markdown subset the pad formats, as byte ranges
 src/store.rs        notes on disk: list, create, atomic save, trash, refresh
-src/paths.rs        notes and lock paths, and the one-time tack migration
+src/paths.rs        notes and lock paths
 src/gpu.rs          skip the unused EGL driver stack when Vulkan works
 src/hide.rs         run sticky-pad-toggle hide, a no-op outside Hyprland
 src/theme.rs        the paper palette
 bin/sticky-pad-toggle   show, hide, or toggle the pad through hyprctl
-contrib/hypr.lua    Hyprland lines for a setup without the Omarchy plugin
+contrib/hypr.lua    Hyprland lines for the Lua config
 packaging/          release archive script and AUR packages
 ```
 
@@ -43,8 +43,7 @@ packaging/          release archive script and AUR packages
 - Add a line to the top section of [CHANGELOG.md](CHANGELOG.md) when users will
   notice the change. Write it for them, not for the code.
 - Keep `sticky-pad-toggle show|hide|toggle` and the window class `sticky-pad`
-  stable. The [Omarchy plugin](https://github.com/0xThrax/omarchy-sticky-pad)
-  depends on both.
+  stable. Users' Hyprland configs depend on both.
 
 ## Releasing
 

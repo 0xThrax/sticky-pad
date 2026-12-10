@@ -5,6 +5,8 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- The pad no longer moves notes from the old `tack` directory, and it no
+  longer reads `TACK_DIR`. Use `STICKY_PAD_DIR` to set the notes directory.
 - Dependencies are updated past 4 RustSec advisories (`url`, `serde_json`)
   and 5 yanked crates.
 - Release archives are built for x86_64 only. An aarch64 archive returns

@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn a_toggle_beside_the_binary_wins_over_the_path() {
-        let dir = std::env::temp_dir().join(format!("tack-hide-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sticky-pad-hide-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(lookup(Some(&dir)), PathBuf::from(TOGGLE), "no sibling yet");
 

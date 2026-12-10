@@ -46,4 +46,4 @@
 
 ## Stable interface
 
-- Keep `sticky-pad-toggle show|hide|toggle` and the window class `sticky-pad` stable. The Omarchy plugin depends on both.
+- Keep `sticky-pad-toggle show|hide|toggle` and the window class `sticky-pad` stable. Users' Hyprland configs depend on both.
