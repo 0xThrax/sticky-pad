@@ -134,6 +134,10 @@ once when you hide the pad, switch notes, or quit. Saves are atomic. A blank
 note is removed when you hide the pad or switch away from it. If its file still
 has text, for example from another program, the file goes to `notes/.trash/`.
 
+If a save fails, for example because the disk is full, the footer says
+`Not saved` and why. The pad then stays on the note: `Ctrl+N`, `Ctrl+PageUp`,
+`Ctrl+PageDown`, `Ctrl+Shift+T`, and `Ctrl+Q` do nothing until a save works.
+
 A `.md` file that is not UTF-8 text is not a note. The pad does not list it and
 never writes it, and the footer names it once. If a note you have open changes
 into such a file, the pad drops it and saves your unsaved text beside it as

@@ -5,6 +5,12 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- After a failed save, the pad keeps your text. Before, `Ctrl+N`,
+  `Ctrl+PageUp`, `Ctrl+PageDown`, or `Ctrl+Q` threw away the text that could
+  not be saved. Now they do nothing until a save works.
+- `Ctrl+Shift+T` saves the note you are typing in before it restores the
+  trashed note. Before, text typed in the last 300 ms was lost.
+- The `Not saved` footer goes away as soon as a save works.
 - A blank new note no longer takes the next note with it. Before, `Ctrl+N`
   then `Escape` or `Ctrl+Q` emptied the next note and then deleted it.
 - `Ctrl+PageDown` from a blank new note goes to the next note. It no longer

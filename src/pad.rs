@@ -145,6 +145,13 @@ type SharedReveal = Rc<Cell<Option<(usize, usize)>>>;
 /// rendering to place one annotation after each arithmetic line.
 type SharedNapkin = Rc<RefCell<Vec<napkin::Answer>>>;
 
+#[cfg(test)]
+thread_local! {
+    /// Number of times `quit` asked gpui to quit, per test thread. The test
+    /// platform ignores `cx.quit()`, so tests read this instead.
+    static QUIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Hide, Some(CONTEXT)),
@@ -166,6 +173,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-!", Heading, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
+}
+
+/// What [`Pad::flush_current`] did with the current note.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flush {
+    /// The note is saved and stays in the list.
+    Kept,
+    /// The note was blank and left the list. `current` points at a neighbor
+    /// note while the editor still holds the pruned text.
+    Pruned,
+    /// The save failed. The editor holds the only copy of the text.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -638,48 +657,52 @@ impl Pad {
 
     /// Save the current note, then prune it when blank. Keeps `current` valid.
     ///
-    /// Returns `true` when the note was pruned. `current` then points at a
-    /// neighbor note while the editor still holds the pruned text, so the
-    /// caller must load `current` before anything saves the editor again.
-    fn flush_current(&mut self, cx: &App) -> bool {
+    /// After [`Flush::Pruned`], the caller must load `current` before anything
+    /// saves the editor again. After [`Flush::Failed`], the caller must not
+    /// replace the editor text or quit, because the editor holds the only copy.
+    fn flush_current(&mut self, cx: &App) -> Flush {
         if self.store.notes.is_empty() {
-            return false;
+            return Flush::Kept;
         }
         let ix = self.current.min(self.store.notes.len() - 1);
         self.current = ix;
         let body = self.editor.read(cx).value().to_string();
-        if let Err(reason) = self.store.save(ix, &body).map_err(|err| err.to_string()) {
-            self.save_state = SaveState::Failed(reason);
-            return false;
+        if let Err(err) = self.store.save(ix, &body) {
+            self.save_state = SaveState::Failed(err.to_string());
+            return Flush::Failed;
+        }
+        if matches!(self.save_state, SaveState::Failed(_)) {
+            self.save_state = SaveState::Saved;
         }
         if !body.trim().is_empty() {
-            return false;
+            return Flush::Kept;
         }
-        let pruned = match self.store.prune_empty(ix) {
-            Ok(pruned) => pruned,
+        match self.store.prune_empty(ix) {
+            Ok(true) => {
+                if self.store.notes.is_empty() {
+                    self.store.create();
+                }
+                self.current = self.current.min(self.store.notes.len() - 1);
+                Flush::Pruned
+            }
+            Ok(false) => Flush::Kept,
             Err(err) => {
                 self.save_state = SaveState::Failed(err.to_string());
-                false
+                Flush::Failed
             }
-        };
-        if pruned {
-            if self.store.notes.is_empty() {
-                self.store.create();
-            }
-            self.current = self.current.min(self.store.notes.len() - 1);
-            return true;
         }
-        false
     }
 
     /// Flush the current note, and reload the editor when the flush pruned it.
     ///
     /// Without the reload, the blur save after a hide, or the `on_release`
     /// flush at quit, writes the pruned blank text over the neighbor note.
-    fn flush_and_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flush_current(cx) {
+    fn flush_and_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Flush {
+        let flush = self.flush_current(cx);
+        if flush == Flush::Pruned {
             self.load(self.current, window, cx);
         }
+        flush
     }
 
     fn load(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -697,14 +720,23 @@ impl Pad {
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_current(cx);
+        if self.flush_current(cx) == Flush::Failed {
+            cx.notify();
+            return;
+        }
         let ix = self.store.create();
         self.load(ix, window, cx);
     }
 
     fn switch(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let from = self.current as isize;
-        let pruned = self.flush_current(cx);
+        let pruned = match self.flush_current(cx) {
+            Flush::Failed => {
+                cx.notify();
+                return;
+            }
+            flush => flush == Flush::Pruned,
+        };
         if self.store.notes.is_empty() {
             self.store.create();
         }
@@ -754,6 +786,12 @@ impl Pad {
         if !trashed.is_file() {
             self.last_trashed = None;
             self.notice = Some("nothing to restore".into());
+            cx.notify();
+            return;
+        }
+        // The restored note replaces the editor text, so save that text first.
+        self.save_task = None;
+        if self.flush_current(cx) == Flush::Failed {
             cx.notify();
             return;
         }
@@ -813,7 +851,13 @@ impl Pad {
 
     fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_task = None;
-        self.flush_and_reload(window, cx);
+        if self.flush_and_reload(window, cx) == Flush::Failed {
+            // The footer shows why. Quitting now would lose the text.
+            cx.notify();
+            return;
+        }
+        #[cfg(test)]
+        QUIT_CALLS.with(|calls| calls.set(calls.get() + 1));
         cx.quit();
     }
 
@@ -2296,7 +2340,7 @@ mod tests {
 
     use super::{
         AtRestDisplay, BOLD, BULLET_PREFIX, Bold, Bullet, HEADING_PREFIX, HEADING_STYLES,
-        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, RefreshAnswer, SAVE_DELAY,
+        HIGHLIGHT, Heading, Highlight, ITALIC, Italic, Pad, QUIT_CALLS, RefreshAnswer, SAVE_DELAY,
         STRIKETHROUGH, SaveState, Strikethrough, Surface, UNDERLINE, Underline,
         at_rest_highlight_ranges, bind_keys, clamp_range, conflict_name, cycle_task_line,
         estimate_block_height, highlight_runs, highlight_runs_reference, indent_line, line_region,
@@ -2802,6 +2846,119 @@ mod tests {
             );
         });
         assert_eq!(fs::read_to_string(dir.join("new.md")).unwrap(), "body!?");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Make the notes directory read-only, or writable again.
+    fn set_read_only(dir: &Path, read_only: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(dir).unwrap().permissions();
+        perms.set_mode(if read_only { 0o555 } else { 0o755 });
+        fs::set_permissions(dir, perms).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_save_keeps_the_text_when_switching_or_starting_a_note(cx: &mut TestAppContext) {
+        let dir = dir("fail-switch");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        set_read_only(&dir, true);
+        type_text(window, "typed", cx);
+        press(window, "ctrl-pagedown", cx);
+        assert_eq!(value(&pad, cx), "new body\ntyped", "Ctrl+PageDown kept it");
+        press(window, "ctrl-n", cx);
+        assert_eq!(value(&pad, cx), "new body\ntyped", "Ctrl+N kept it");
+        assert_eq!(count(&pad, cx), 2);
+
+        set_read_only(&dir, false);
+        press(window, "ctrl-pagedown", cx);
+        assert_eq!(value(&pad, cx), "old body\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\ntyped"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_save_keeps_the_pad_open_on_quit(cx: &mut TestAppContext) {
+        let dir = dir("fail-quit");
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        set_read_only(&dir, true);
+        type_text(window, "typed", cx);
+        QUIT_CALLS.with(|calls| calls.set(0));
+        press(window, "ctrl-q", cx);
+        assert_eq!(QUIT_CALLS.with(|calls| calls.get()), 0);
+        assert_eq!(value(&pad, cx), "new body\ntyped");
+
+        set_read_only(&dir, false);
+        press(window, "ctrl-q", cx);
+        assert_eq!(QUIT_CALLS.with(|calls| calls.get()), 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("new.md")).unwrap(),
+            "new body\ntyped"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn restore_keeps_text_typed_just_before_it(cx: &mut TestAppContext) {
+        let dir = dir("restore-typing");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-shift-d", cx);
+        assert_eq!(value(&pad, cx), "old body\n");
+        type_text(window, "typed", cx);
+        // Before the autosave delay runs out.
+        press(window, "ctrl-shift-t", cx);
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+
+        assert_eq!(value(&pad, cx), "new body\n");
+        assert_eq!(
+            fs::read_to_string(dir.join("old.md")).unwrap(),
+            "old body\ntyped"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_later_successful_save_clears_the_not_saved_footer(cx: &mut TestAppContext) {
+        let dir = dir("fail-clears");
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        set_read_only(&dir, true);
+        type_text(window, "typed", cx);
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+        pad.read_with(cx, |pad, _| {
+            assert!(matches!(pad.save_state, SaveState::Failed(_)));
+        });
+
+        set_read_only(&dir, false);
+        press(window, "escape", cx);
+        pad.read_with(cx, |pad, _| {
+            assert!(
+                !matches!(pad.save_state, SaveState::Failed(_)),
+                "the save on Escape worked, state was {:?}",
+                pad.save_state
+            );
+        });
 
         fs::remove_dir_all(&dir).unwrap();
     }
