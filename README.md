@@ -5,22 +5,21 @@ A small Markdown sticky note for Hyprland. Press `SUPER+N`, type, press
 
 ![Sticky Pad at rest, showing a note with a heading, a checklist, a highlight, and inline code](docs/images/at-rest.png)
 
-Sticky Pad is one window that stays resident, so it appears the moment you ask
-for it and hides again without closing. Each note is a plain Markdown file on
-your disk. While you type, the Markdown formats in place. When you click away,
-the pad shows the note rendered, with real headings and checkboxes.
+Sticky Pad is one window that stays in memory. It appears at once when you
+press the key, and it hides without closing. Each note is a plain Markdown
+file on your disk. While you type, the Markdown formats in place. When you
+click away, the pad shows the rendered note, with real headings and
+checkboxes.
 
 It is written in Rust with gpui, through
 [gpui-kit](https://github.com/longbridge/gpui-kit). It is made for
-[Omarchy](https://omarchy.org/), and runs on any Hyprland that uses the Lua
+[Omarchy](https://omarchy.org/). It runs on any Hyprland that uses the Lua
 config.
 
 ## Install
 
-> **Not published yet.** The AUR packages below are built and tested, but
-> they are not public. Publishing them needs this
-> repository to be public, and that decision is still open. Until then,
-> install [from source](#from-source).
+> **Not published yet.** The AUR packages below are built and tested, but they
+> are not on the AUR yet. Until they are, install [from source](#from-source).
 
 ### Omarchy
 
@@ -88,153 +87,90 @@ The script needs `jq`. When no pad runs, `show` and `toggle` start one, through
 
 | Key | Action |
 |---|---|
-| `SUPER+N` | Show the pad, focus it, or hide it if it is focused |
-| `Escape` | Save and hide the pad (closes the format panel first if it is open) |
+| `SUPER+N` | Show the pad and focus it. If it has focus, hide it. |
+| `Escape` | Save and hide the pad. If the format panel is open, close the panel first. |
 | `Ctrl+N` | New note |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | Newer / older note |
-| `Ctrl+B` | Bold (`**text**`) |
-| `Ctrl+I` | Italic (`_text_`) |
-| `Ctrl+H` | Highlight (`==text==`) |
-| `Ctrl+U` | Underline (`<u>text</u>`) |
-| `Ctrl+Shift+X` | Strikethrough (`~~text~~`) |
-| `Ctrl+Shift+8` | Bullet the selected lines (`- `), or unbullet them when all are bullets |
-| `Ctrl+Shift+1` | Make the selected lines a heading (`# `) |
-| `Ctrl+Enter` | Cycle a line through plain, `- [ ] `, and `- [x] ` |
+| `Ctrl+B`, `Ctrl+I`, `Ctrl+H`, `Ctrl+U`, `Ctrl+Shift+X` | Bold, italic, highlight, underline, strikethrough |
+| `Ctrl+Shift+8` | Bullet the selected lines |
+| `Ctrl+Shift+1` | Make the selected lines a heading |
+| `Ctrl+Enter` | Change a line to an open task, then a done task, then a plain line |
 | `Tab` / `Shift+Tab` | Indent or outdent the selected list lines |
+| `F5` | Show the answer for the line that has the caret |
 | `F6` | Focus the `Aa` format panel |
 | `Ctrl+Shift+D` | Move the note to `notes/.trash/` |
-| `Ctrl+Shift+T` | Restore the note you last trashed in this session |
+| `Ctrl+Shift+T` | Restore the note that you trashed last in this session |
 | `Ctrl+Q` | Save and quit |
 
-Each format key toggles: press it again and the markers come off. With nothing
-selected, it inserts the markers and puts the caret between them. The `Aa`
-control in the footer offers the same actions, plus heading levels 2 to 6.
+While you type, the pad formats the Markdown in place. When the pad loses
+focus, it shows the rendered note. [Markdown in Sticky Pad](docs/markdown.md)
+lists the syntax, the format keys, and the list keys.
 
-`Enter` at the end of a list item starts the next item: `- milk` continues with
-`- `, `3. x` with `4. `, and `- [x] done` with `- [ ] `. `Enter` on an empty item
-ends the list. `Enter` before the marker moves the item down one line.
-`Shift+Enter` inserts a plain line break.
+### Arithmetic answers
 
-### Markdown
+A line that is only arithmetic shows its answer after the line. For example,
+`1200 * 3 + 40` shows `= 3,640`.
 
-Sticky Pad formats this subset: `# headings` (levels 1 to 6), `**bold**`,
-`_italic_` or `*italic*`, `==highlight==`, `<u>underline</u>`,
-`~~strikethrough~~`, `` `code` ``, fenced code blocks, `-`, `*`, `+`, and `1.`
-lists with nesting, and `- [ ]` / `- [x]` tasks. `_` and `*` format only at word
-boundaries, so `my_var_name` and `2 * 3 * 4` stay literal.
+- The operators are `+`, `-`, `*`, `/`, `×`, and `÷`. Parentheses group terms.
+  The usual order of operations applies.
+- Numbers can have decimals and thousands separators, for example `1,250.5`.
+- The result is exact. `0.1 + 0.2` is `0.3`. A result that does not end, such
+  as `1 / 3`, is rounded and shows `≈` instead of `=`.
+- The line with the caret shows no answer, so a half-typed line shows nothing.
+  Press `F5` to see the answer for that line.
+- The answer is not text in the note. The pad never saves it to the file.
 
-While the pad is focused, you edit the Markdown source. Markers show on the
-block your caret is in and are hidden elsewhere. List and task markers always
-show. When the pad loses focus, it shows the rendered note. Click it to edit
-again. The file on disk is never rewritten by either view.
+These lines get no answer:
+
+- A line with letters, units, currency signs, `%`, or `=`.
+- A number alone, such as `3.14`.
+- A date or a phone number, such as `2026-12-09` or `555-1234`. To subtract,
+  put spaces around the `-`: `10 - 5`.
+- A list item and a line in a code block.
 
 ### Notes on disk
 
-Notes live in `~/.local/share/sticky-pad/notes/` (or under `$XDG_DATA_HOME`),
-one `.md` file per note, newest first. Edits save after 300 ms of idle, and at
-once when you hide the pad, switch notes, or quit. Saves are atomic. A blank
-note is removed when you hide the pad or switch away from it. If its file still
-has text, for example from another program, the file goes to `notes/.trash/`.
+Notes are in `~/.local/share/sticky-pad/notes/`, or under `$XDG_DATA_HOME` if
+you set it. Each note is one `.md` file. The list is newest first.
 
-If a save fails, for example because the disk is full, the footer says
-`Not saved` and why. The pad then stays on the note: `Ctrl+N`, `Ctrl+PageUp`,
-`Ctrl+PageDown`, `Ctrl+Shift+T`, and `Ctrl+Q` do nothing until a save works.
+- **Saves.** The pad saves 300 ms after you stop typing. It also saves at once
+  when it loses focus, for example on a `SUPER+N` hide, and when you press
+  `Escape`, switch notes, or quit. Each save is atomic.
+- **Blank notes.** The pad removes a blank note when you press `Escape`, switch
+  to another note, or quit. A `SUPER+N` hide keeps it until then. If the file
+  of a blank note has text, for example from another program, the file goes to
+  `notes/.trash/`. The pad never deletes a file that has text.
+- **Failed saves.** If a save fails, for example because the disk is full, the
+  footer shows `Not saved` and the cause. The pad stays on the note.
+  `Ctrl+N`, `Ctrl+PageUp`, `Ctrl+PageDown`, `Ctrl+Shift+T`, and `Ctrl+Q` do
+  nothing until a save succeeds.
+- **Symbolic links.** A symbolic link is not a note, even if it points to a
+  `.md` file. The pad does not show it and never writes through it. A save
+  keeps the permissions of the file.
+- **Files that are not UTF-8.** A `.md` file that is not UTF-8 text is not a
+  note. The pad does not show it and never writes it. The footer names it once
+  each time the pad starts. If a note that you have open changes into such a
+  file, the pad removes the note from the list. It saves your unsaved text
+  beside the file as `<name>.conflict.md`.
 
-A symbolic link is not a note, even when it points at a `.md` file. The pad
-does not list it and never writes through it. A save keeps the file's
-permissions.
+You can edit the files with another program. When the pad gets focus, it reads
+the directory again:
 
-A `.md` file that is not UTF-8 text is not a note. The pad does not list it and
-never writes it, and the footer names it once. If a note you have open changes
-into such a file, the pad drops it and saves your unsaved text beside it as
-`<name>.conflict.md`.
+- It reloads a changed note and shows new `.md` files.
+- It removes notes whose file is gone. If you had unsaved text in such a note,
+  the pad saves that text again and tells you.
+- It sorts the list newest first. The note that you have open stays open.
+- If the pad and another program both changed the same note, the pad keeps its
+  own text. It writes the other version beside the note as
+  `<name>.conflict.md` and tells you in the footer. Before each save, the pad
+  also checks if the file changed since it last read or wrote the file. A
+  second copy for the same note is `<name>.conflict-2.md`, then
+  `<name>.conflict-3.md`.
 
-You can edit the files with any other program. When the pad is focused again,
-it reloads a changed note, picks up new `.md` files, and drops notes with text
-whose file is gone. The list is then newest first again, and the note you have open stays
-open. If the pad and another program both changed the same note, the pad keeps
-its own text, writes the other version beside it as `<name>.conflict.md`, and
-says so in the footer. This also applies while the pad is focused: before
-each save, the pad checks if the file changed since it last read or wrote it.
-A second copy for the same note is named `<name>.conflict-2.md`, and so on.
-If you had unsaved text in a note whose file is gone, the pad saves that text
-again and says so.
+### Sync between machines
 
-## Sync between machines
-
-Sticky Pad has no sync of its own. To have the same notes on two machines, sync
-the notes directory with [Syncthing](https://syncthing.net/). Syncthing copies
-the files directly between your machines, so no server or cloud holds your
-notes. [ADR 0001](docs/adr/0001-sync-outside-the-pad.md) says why.
-
-Sync works for a handoff: you write on one machine, and the other machine has
-the notes a few seconds after both are on. It is not live co-editing. Syncthing
-copies files only while both machines are on at the same time.
-
-### Set up Syncthing
-
-Do these steps on each machine. Back up the notes directory first: the first
-sync merges the notes of both machines into one list.
-
-1. Install Syncthing and start it as a user service:
-
-   ```sh
-   sudo pacman -S syncthing
-   systemctl --user enable --now syncthing.service
-   ```
-
-2. Open the Syncthing ports in the firewall. Omarchy turns on `ufw`, which
-   blocks them. Port 22000 carries the sync, and port 21027 finds the other
-   machine on your network:
-
-   ```sh
-   sudo ufw allow 22000/tcp
-   sudo ufw allow 22000/udp
-   sudo ufw allow 21027/udp
-   ```
-
-3. Open the Syncthing web UI at <http://127.0.0.1:8384>.
-4. Optional, to keep all traffic between your own machines: in **Actions >
-   Settings > Connections**, turn off **Global Discovery**, **Enable
-   Relaying**, and **Enable NAT traversal**. Keep **Local Discovery** on.
-5. In **Add Remote Device**, enter the other machine's device ID. It is in
-   **Actions > Show ID** on that machine. With step 4 done, set **Addresses**
-   on the **Advanced** tab, for example
-   `tcp://192.0.2.10:22000, tcp://desktop:22000`. The second address is the
-   machine's VPN host name, so the machines also connect away from home.
-6. In **Add Folder**, set:
-   - **Folder ID**: `sticky-pad-notes`, the same on both machines.
-   - **Folder Path**: `~/.local/share/sticky-pad/notes`, or your
-     `STICKY_PAD_DIR`.
-   - **Sharing**: tick the other machine.
-   - **Ignore Patterns**: the line below. It skips the pad's temporary save
-     files.
-
-     ```text
-     .*.tmp
-     ```
-
-Sync the whole directory, `.trash/` included. A note you trash on one machine
-then moves to the trash on the other machine too.
-
-Optional: in the folder's **File Versioning** tab, choose **Trash Can File
-Versioning**. Syncthing then keeps a copy of each file that sync changes or
-deletes.
-
-### What the pad does with sync
-
-- **A note from the other machine** shows up when the pad appears, in its place
-  by date. `Ctrl+PageUp` reaches it.
-- **A note trashed or deleted on the other machine** leaves the list. If you
-  had unsaved text in it, the pad saves that text again.
-- **A note changed on both machines before they synced** gives a Syncthing
-  conflict file, `<name>.sync-conflict-<date>-<time>-<id>.md`. The pad does
-  not list it as a note. The footer names it once, the first time the pad
-  finds it. Merge the two versions by hand, then delete the conflict file.
-
-The order of the list comes from each file's modified time, set by the clock of
-the machine that wrote it. Keep the clocks of both machines in sync. Omarchy
-does this by default.
+Sticky Pad has no sync of its own. You can sync the notes directory between
+machines with Syncthing. [Sync between machines](docs/sync.md) has the setup.
 
 ## Configuration
 
@@ -243,76 +179,60 @@ Sticky Pad has no config file. It reads these environment variables:
 | Variable | Effect |
 |---|---|
 | `STICKY_PAD_DIR` | Use this notes directory instead of `~/.local/share/sticky-pad/notes`. |
-| `STICKY_PAD_BIN` | The binary `sticky-pad-toggle` starts, instead of the first `sticky-pad` on `PATH`. |
+| `STICKY_PAD_BIN` | The binary that `sticky-pad-toggle` starts, instead of the first `sticky-pad` on `PATH`. |
 | `STICKY_PAD_GL=1` | Load the OpenGL driver stack as well as Vulkan. See below. |
 
 On Omarchy, set a variable for the pad with `hl.env` in your Hyprland config,
-for example `hl.env("STICKY_PAD_GL", "1")`, then quit the pad with `Ctrl+Q` and
+for example `hl.env("STICKY_PAD_GL", "1")`. Then quit the pad with `Ctrl+Q` and
 press `SUPER+N` to start it again.
 
 ### Graphics and `STICKY_PAD_GL`
 
-gpui opens both a Vulkan and an OpenGL backend. Even when it renders with
-Vulkan, the OpenGL side loads every EGL driver installed on the system, which
-can be Mesa's GL driver and the whole NVIDIA EGL stack. On startup, if a Vulkan
-driver is installed, Sticky Pad tells glvnd to load no EGL driver, and the
-window renders through Vulkan as usual. [Footprint](#footprint) shows the
-difference on one machine.
+gpui opens a Vulkan backend and an OpenGL backend. When it renders with
+Vulkan, the OpenGL side still loads each EGL driver on the system, for example
+the Mesa GL driver and the NVIDIA EGL stack. These drivers use memory and
+threads, but the pad does not use them.
 
-If no Vulkan driver is installed, Sticky Pad leaves the environment alone and
-the OpenGL fallback works as before. If a Vulkan driver is installed but cannot
-open the window, for example in a virtual machine, Sticky Pad prints the error
-and starts again once with `STICKY_PAD_GL=1`. If you set `__EGL_VENDOR_LIBRARY_FILENAMES`
-or `__EGL_VENDOR_LIBRARY_DIRS` yourself, Sticky Pad does not override it.
+- If a Vulkan driver is installed, the pad tells glvnd to load no EGL driver.
+  The window renders through Vulkan.
+- If no Vulkan driver is installed, the pad does not change the environment.
+  The OpenGL fallback works as usual.
+- If a Vulkan driver is installed but cannot open the window, for example in a
+  virtual machine, the pad prints the error. Then it starts again once with
+  `STICKY_PAD_GL=1`.
+- If you set `__EGL_VENDOR_LIBRARY_FILENAMES` or `__EGL_VENDOR_LIBRARY_DIRS`,
+  the pad does not change it.
 
-If the pad shows no window or renders wrongly, start it with `STICKY_PAD_GL=1`.
-
-## Footprint
-
-Measured on 2026-10-14 on one laptop (AMD Radeon 680M, Hyprland 0.56.2). The
-pad was the v0.1.0 release archive, built on Ubuntu 24.04 by the release
-recipe and installed as `sticky-pad-bin`. It was started through `uwsm-app` and measured hidden, 5 seconds after start:
-
-| | Default | `STICKY_PAD_GL=1` |
-|---|---|---|
-| Binary size | 28.5 MB | 28.5 MB |
-| Resident memory (RSS) | 65 MB | 125 MB |
-| Threads | 22 to 23 | 29 |
-| CPU time over the next 30 s, hidden | 20 ms | 20 ms |
-
-Most of the binary is gpui itself: the UI framework, the GPU stack, and the
-D-Bus, X11, and image code it always compiles in. Other GPUs and drivers will
-give different numbers.
+If the pad shows no window or renders incorrectly, start it with
+`STICKY_PAD_GL=1`.
 
 ## Limitations
 
-- **Hidden markers keep their width while you edit.** The editor cannot
-  collapse text it draws transparent, so `buy **milk** today` shows gaps where
-  the `**` markers are. The rendered view, shown when the pad is not focused,
-  has no gaps.
-
-  ![The same note while editing, with gaps where hidden markers are](docs/images/editing.png)
-
-- **Headings are body-sized while you edit.** The editor cannot change text
-  size within a line, so headings use weight only while the pad is focused and
-  their real sizes at rest. Lines reflow when the view swaps.
-- **A pad started hidden keeps blinking until its first show and hide.** The
-  caret blink stops when the pad's window is deactivated, which is what hiding
-  does. A pad launched hidden at login is not deactivated until its first show
-  and hide, so its 500 ms blink timer keeps waking the process until then.
-- **Hyprland only.** Showing and hiding the pad go through Hyprland's special
-  workspaces and Lua dispatch, so other compositors are not supported.
-- **Focus after `SUPER+N` depends on xdg-activation.** If keystrokes do not
-  reach the pad after it appears, add
+- **Hyprland only.** The pad shows and hides through the special workspaces and
+  the Lua dispatch of Hyprland. Other compositors are not supported.
+- **Focus after `SUPER+N` needs xdg-activation.** If your keys do not go to the
+  pad after it appears, add
   `hl.config({ misc = { focus_on_activate = true } })` to your Hyprland config.
 - **One pad.** There is one window and no search.
-- **Sync is not built in.** Sync goes through Syncthing, so it needs both
-  machines on at the same time. See [Sync between machines](#sync-between-machines).
+- **The editor shows gaps and small headings.** Hidden markers keep their width,
+  and headings have body size while you edit. The rendered view has neither
+  problem. See [Limits of the editor](docs/markdown.md#limits-of-the-editor).
+- **A pad started hidden blinks until its first show and hide.** The caret
+  blink stops when the window loses focus, and a hide does that. A pad that
+  starts hidden at login does not lose focus until you show and hide it once.
+  Until then, its 500 ms blink timer wakes the process.
+- **Sync is not built in.** Syncthing syncs only while both machines are on.
+  See [Sync between machines](docs/sync.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Changes for each release are in
-[CHANGELOG.md](CHANGELOG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). [CHANGELOG.md](CHANGELOG.md) lists the
+changes in each release.
+
+## Security
+
+To report a security problem, see [SECURITY.md](SECURITY.md). Do not open a
+public issue.
 
 ## License
 
