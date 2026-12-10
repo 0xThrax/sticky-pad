@@ -30,7 +30,7 @@ use gpui_kit::*;
 use crate::hide;
 use crate::markdown::{self, Mark, Parsed};
 use crate::napkin;
-use crate::store::{Note, Store, unused_path};
+use crate::store::{Note, Store, unused_path, unused_path_except};
 use crate::theme;
 
 actions!(
@@ -768,13 +768,17 @@ impl Pad {
                 return;
             }
         };
-        self.last_trashed = Some((trashed, original));
         if self.store.notes.is_empty() {
             self.store.create();
         }
         let ix = ix.min(self.store.notes.len() - 1);
         self.load(ix, window, cx);
-        self.notice = Some("moved to trash; Ctrl+Shift+T restores".into());
+        // A note with no file moved nothing, so the slot keeps the last note
+        // that really went to the trash.
+        if let Some(trashed) = trashed {
+            self.last_trashed = Some((trashed, original));
+            self.notice = Some("moved to trash; Ctrl+Shift+T restores".into());
+        }
         cx.notify();
     }
 
@@ -799,8 +803,12 @@ impl Pad {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let target = if original.exists() {
-            unused_path(&self.store.dir, &name)
+        // A note in the list may hold the name without a file yet.
+        let held = self.store.notes.iter().any(|note| note.path == original);
+        let target = if original.exists() || held {
+            unused_path_except(&self.store.dir, &name, |path| {
+                self.store.notes.iter().any(|note| note.path == path)
+            })
         } else {
             original
         };
@@ -2348,7 +2356,7 @@ mod tests {
     };
     use crate::hide::HIDE_CALLS;
     use crate::markdown::Mark;
-    use crate::store::Store;
+    use crate::store::{Note, Store};
     use crate::theme;
 
     fn dir(name: &str) -> PathBuf {
@@ -2959,6 +2967,73 @@ mod tests {
                 pad.save_state
             );
         });
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn trashing_a_blank_note_keeps_the_restore_slot(cx: &mut TestAppContext) {
+        let dir = dir("trash-slot");
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-shift-d", cx);
+        assert_eq!(value(&pad, cx), "", "a blank note replaced the last one");
+        // A second press by accident trashes the blank note, which has no file.
+        press(window, "ctrl-shift-d", cx);
+        press(window, "ctrl-shift-t", cx);
+
+        assert_eq!(value(&pad, cx), "new body\n");
+        assert!(dir.join("new.md").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_restored_note_never_shares_a_path_with_a_blank_note(cx: &mut TestAppContext) {
+        let dir = dir("restore-path");
+        write_note(&dir, "old.md", "old body\n", 1_000);
+        write_note(&dir, "new.md", "new body\n", 2_000);
+        let (window, pad) = open(cx, dir.clone());
+        cx.run_until_parked();
+
+        press(window, "ctrl-shift-d", cx);
+        // A blank note that has not been saved yet holds the trashed note's
+        // name, as a new note made in the same second would.
+        pad.update(cx, |pad, _| {
+            pad.store.notes.insert(
+                0,
+                Note {
+                    path: dir.join("new.md"),
+                    body: String::new(),
+                    modified: UNIX_EPOCH,
+                },
+            );
+            pad.current = 0;
+        });
+        press(window, "ctrl-shift-t", cx);
+
+        let paths: Vec<PathBuf> = pad.read_with(cx, |pad, _| {
+            pad.store.notes.iter().map(|n| n.path.clone()).collect()
+        });
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            paths.len(),
+            unique.len(),
+            "two notes share a path: {paths:?}"
+        );
+
+        // Leaving any blank note must not delete the restored file.
+        press(window, "ctrl-pageup", cx);
+        press(window, "ctrl-pagedown", cx);
+        press(window, "ctrl-pagedown", cx);
+        let restored = paths
+            .iter()
+            .find(|p| fs::read_to_string(p).is_ok_and(|b| b == "new body\n"));
+        assert!(restored.is_some(), "the restored file is gone: {paths:?}");
 
         fs::remove_dir_all(&dir).unwrap();
     }

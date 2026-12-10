@@ -5,6 +5,9 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- `Ctrl+Shift+D` on a blank note that was never saved no longer takes the
+  place of the note you trashed before it, so `Ctrl+Shift+T` still restores
+  that note.
 - After a failed save, the pad keeps your text. Before, `Ctrl+N`,
   `Ctrl+PageUp`, `Ctrl+PageDown`, or `Ctrl+Q` threw away the text that could
   not be saved. Now they do nothing until a save works.

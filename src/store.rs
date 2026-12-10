@@ -273,7 +273,10 @@ impl Store {
     }
 
     /// Move a note into `.trash/`, suffixing the name on collision.
-    pub fn trash(&mut self, ix: usize) -> io::Result<PathBuf> {
+    ///
+    /// Returns the file's path in the trash, or `None` when the note had no
+    /// file yet, so there was nothing to move.
+    pub fn trash(&mut self, ix: usize) -> io::Result<Option<PathBuf>> {
         let trash = self.dir.join(".trash");
         fs::create_dir_all(&trash)?;
         let note = &self.notes[ix];
@@ -291,12 +294,15 @@ impl Store {
             None
         };
         self.notes.remove(ix);
-        Ok(target.unwrap_or_else(|| trash.join(name)))
+        Ok(target)
     }
 
     fn unique_stem(&self, base: &str) -> String {
+        // A name in the trash is taken too, so a restore can bring the
+        // trashed note back under its own name.
         let taken = |stem: &str| {
             self.dir.join(format!("{stem}.md")).exists()
+                || self.dir.join(".trash").join(format!("{stem}.md")).exists()
                 || self
                     .notes
                     .iter()
@@ -337,8 +343,15 @@ fn file_mtime(path: &Path, fallback: SystemTime) -> SystemTime {
 
 /// A free path in `dir` for `name`, adding `-2`, `-3`, ... before the extension.
 pub(crate) fn unused_path(dir: &Path, name: &str) -> PathBuf {
+    unused_path_except(dir, name, |_| false)
+}
+
+/// Like [`unused_path`], but a path for which `held` returns true is taken too,
+/// even with no file on disk. For a name that a note holds before its first save.
+pub(crate) fn unused_path_except(dir: &Path, name: &str, held: impl Fn(&Path) -> bool) -> PathBuf {
+    let free = |path: &Path| !path.exists() && !held(path);
     let first = dir.join(name);
-    if !first.exists() {
+    if free(&first) {
         return first;
     }
     let stem = Path::new(name)
@@ -355,7 +368,7 @@ pub(crate) fn unused_path(dir: &Path, name: &str) -> PathBuf {
             None => format!("{stem}-{n}"),
         };
         let path = dir.join(candidate);
-        if !path.exists() {
+        if free(&path) {
             return path;
         }
         n += 1;
@@ -526,6 +539,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_note_never_takes_the_name_of_a_trashed_note() {
+        let dir = temp_dir("stem-trash");
+        let store = Store::open(dir.clone()).unwrap();
+        fs::write(dir.join(".trash").join("20260101-000000.md"), "old\n").unwrap();
+
+        assert_eq!(store.unique_stem("20260101-000000"), "20260101-000000-2");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn trash_moves_and_avoids_overwrite() {
         let dir = temp_dir("t4");
         let mut store = Store::open(dir.clone()).unwrap();
@@ -533,7 +557,7 @@ mod tests {
         let a = store.create();
         store.save(a, "a").unwrap();
         let a_path = store.notes[a].path.clone();
-        store.trash(a).unwrap();
+        store.trash(a).unwrap().unwrap();
 
         let b = store.create();
         store.save(b, "b").unwrap();
@@ -541,7 +565,7 @@ mod tests {
         let renamed = dir.join(&shared);
         fs::rename(&store.notes[b].path, &renamed).unwrap();
         store.notes[b].path = renamed;
-        store.trash(b).unwrap();
+        store.trash(b).unwrap().unwrap();
 
         let trash = dir.join(".trash");
         let count = fs::read_dir(&trash)
