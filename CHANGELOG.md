@@ -5,6 +5,14 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+- `sticky-pad-toggle` on a named workspace shows the pad there. Before, the
+  negative workspace id moved the pad to another workspace.
+- `sticky-pad-toggle hide`, or an unknown command, no longer starts the pad
+  when none runs.
+- `sticky-pad-toggle` starts the pad without uwsm when `uwsm-app` is missing,
+  and says so when `jq` or `sticky-pad` is missing.
+- A second pad that finds no window of the first one no longer starts pads in
+  a loop.
 - A symbolic link in the notes folder is no longer listed as a note, and no
   save or conflict copy writes through a link. A synced folder can hold links
   that point outside it.

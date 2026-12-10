@@ -31,6 +31,10 @@ pub fn request() {
 
 /// Run `sticky-pad-toggle <arg>` detached, if a Hyprland session is present.
 ///
+/// `STICKY_PAD_NO_LAUNCH` tells the script never to start a pad. A second
+/// pad asks the script to show the first one; if the script started a pad
+/// when it found no window, the two would start each other with no end.
+///
 /// The pad is resident, so a dropped `Child` would stay a zombie for the whole
 /// session. A short-lived thread waits on it and reaps the entry as soon as the
 /// toggle exits.
@@ -40,6 +44,7 @@ pub fn spawn_toggle(arg: &str) {
     }
     let child = Command::new(script_path())
         .arg(arg)
+        .env("STICKY_PAD_NO_LAUNCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

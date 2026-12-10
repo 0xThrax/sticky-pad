@@ -40,8 +40,11 @@ active_address() {
   hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' 2>/dev/null || true
 }
 
+# The current workspace as a selector. A named workspace has a negative id,
+# and Hyprland reads a leading '-' as a relative move, so it goes by name.
 active_workspace() {
-  hyprctl activeworkspace -j 2>/dev/null | jq -r '.id' 2>/dev/null || true
+  hyprctl activeworkspace -j 2>/dev/null \
+    | jq -r 'if .id > 0 then (.id | tostring) else "name:" + .name end' 2>/dev/null || true
 }
 
 dispatch() {
@@ -79,27 +82,58 @@ hide() {
 
 # `STICKY_PAD_BIN` wins; otherwise the first `sticky-pad` on PATH, so a packaged
 # /usr/bin install is never shadowed by a stale copy in a fixed location.
+# `uwsm-app` runs it as a session app when uwsm is present.
 launch() {
   local bin="${STICKY_PAD_BIN:-}"
   if [ -z "$bin" ]; then
     bin="$(command -v sticky-pad 2>/dev/null || true)"
   fi
-  [ -n "$bin" ] || return 1
-  setsid uwsm-app -- "$bin" >/dev/null 2>&1 &
+  if [ -z "$bin" ]; then
+    printf 'sticky-pad-toggle: sticky-pad is not on PATH\n' >&2
+    return 1
+  fi
+  if command -v uwsm-app >/dev/null 2>&1; then
+    setsid uwsm-app -- "$bin" >/dev/null 2>&1 &
+  else
+    setsid "$bin" >/dev/null 2>&1 &
+  fi
+}
+
+usage() {
+  printf 'usage: sticky-pad-toggle [show|hide|toggle]\n' >&2
 }
 
 main() {
   local cmd="${1:-toggle}" addr
+  case "$cmd" in
+    show | hide | toggle) ;;
+    *)
+      usage
+      return 2
+      ;;
+  esac
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'sticky-pad-toggle: jq is required\n' >&2
+    return 1
+  fi
   addr="$(find_window)"
 
   if [ -z "$addr" ]; then
-    launch || return 0
+    # There is nothing to hide. The pad sets STICKY_PAD_NO_LAUNCH when it runs
+    # this script, so a pad that has no window yet never starts another pad.
+    if [ "$cmd" = hide ] || [ -n "${STICKY_PAD_NO_LAUNCH:-}" ]; then
+      return 0
+    fi
+    launch || return 1
     for _ in $(seq 1 60); do
       sleep 0.05
       addr="$(find_window)"
       [ -n "$addr" ] && break
     done
-    [ -n "$addr" ] || return 0
+    if [ -z "$addr" ]; then
+      printf 'sticky-pad-toggle: sticky-pad opened no window in 3 seconds\n' >&2
+      return 1
+    fi
     show "$addr"
     return 0
   fi
@@ -117,10 +151,6 @@ main() {
       else
         show "$addr"
       fi
-      ;;
-    *)
-      printf 'usage: sticky-pad-toggle [show|hide|toggle]\n' >&2
-      return 2
       ;;
   esac
 }

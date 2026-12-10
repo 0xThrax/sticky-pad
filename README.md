@@ -83,6 +83,9 @@ other window, and hides it again. Without the autostart line, the first
 Lua dispatch form (`hl.dsp.*`), so it needs Hyprland's Lua configuration. A
 `hyprland.conf` setup is not supported.
 
+The script needs `jq`. When no pad runs, `show` and `toggle` start one, through
+`uwsm-app` if uwsm is installed. `hide` with no pad running does nothing.
+
 ## Using the pad
 
 | Key | Action |
