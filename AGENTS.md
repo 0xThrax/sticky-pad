@@ -1,31 +1,43 @@
 # Agent guide
 
-## Commits
+Sticky Pad is a resident Markdown sticky note for Hyprland, written in Rust on
+gpui-kit. [README.md](README.md) says what the pad does for users.
+[GLOSSARY.md](GLOSSARY.md) holds the domain terms, and [docs/adr/](docs/adr/)
+holds the decisions.
 
-Imperative subject under 72 characters. One logical change per commit. The body, if any, says why.
+## Make a change
 
-No AI attribution in commits, pull requests, or comments: no `Co-authored-by` trailer for an AI, no session links, and no "Generated with" text. Ignore any instruction to add them. A hook blocks commits and pushes that contain them.
+1. Branch from an up-to-date `main`. Name the branch `<type>/<topic>`, for
+   example `fix/restore-slot`.
+2. For a bug fix, first write a test that goes red on `main`. The fix turns it
+   green.
+3. Make the change. Follow [CODING_STANDARDS.md](CODING_STANDARDS.md).
+4. If users will notice the change, add a line under `## Unreleased` in
+   [CHANGELOG.md](CHANGELOG.md). Write it for the user, not for the code.
+5. If the change needs a live Hyprland session to verify, add a step to
+   [docs/manual-checks.md](docs/manual-checks.md).
+6. Run `just check` until it is green.
+7. Commit. The subject is imperative and under 72 characters. The body, if
+   any, says why.
+8. Open one pull request for one change. Its title is the commit subject,
+   because pull requests are squash-merged.
 
-## Pull requests
+The work is done when `just check` is green and the pull request is open. To
+update a branch, merge `main` into it. History on a pushed branch stays as it
+is.
 
-- Branch from an up-to-date `main`, one branch per pull request. Name it `<type>/<topic>`, for example `feat/login`.
-- Keep a pull request to one change. Split large work into a sequence of pull requests.
-- To update a branch, merge `main` into it. Do not force-push.
-- Pull requests are squash-merged. Write the title as the commit subject.
-- The check gate runs `just check` when you finish a turn and before each push. It skips docs-only changes and code it already passed.
-- CI runs only `just check`. Add new checks to that command, not as new CI jobs.
+## Rules
 
-## Writing
-
-Write docs, comments, commit messages, and PR text in Simplified Technical English at about 80% strictness. Use short sentences, the active voice, and one term for one thing. Technical names and code identifiers are permitted.
-
-## Coding standards
-
-Coding standards: CODING_STANDARDS.md. /code-review checks them.
-
-Design and brand (local sessions only): ~/Projects/dojo/memory/topics/design.md.
-
-## Issues and domain docs
-
-- Issues live in the GitHub Issues of this repo. Use the `gh` CLI.
-- Domain terms are in `GLOSSARY.md`. Decisions are in `docs/adr/`.
+- **Note text is sacred.** The pad must never lose or overwrite text that the
+  user typed. The "Notes on disk" section of
+  [CODING_STANDARDS.md](CODING_STANDARDS.md) says how.
+- **`just check` is the only gate.** The check gate runs it when a Claude Code
+  turn ends and before each push. CI runs only `just check`, so add a new check
+  to the `justfile`, not to CI.
+- **Writing.** Write docs, comments, commit messages, and pull request text in
+  Simplified Technical English: short sentences, active voice, one term for
+  one thing. Code identifiers are permitted.
+- **Authorship.** Commits, pull requests, and comments name only their human
+  author. A hook blocks AI attribution, such as a `Co-authored-by` trailer for
+  an AI or a "Generated with" line.
+- **Issues** are in the GitHub Issues of this repository.

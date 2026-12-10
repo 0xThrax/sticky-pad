@@ -10,12 +10,21 @@ just check
 cargo build --release --locked
 ```
 
-`just check` runs `cargo fmt`, `cargo clippy`, the tests, and `shellcheck`.
-The [justfile](justfile) lists each step.
+`just check` runs `cargo fmt`, `cargo clippy`, the tests, `shellcheck`, and
+`cargo deny`. The [justfile](justfile) lists each step. Install the two extra
+tools first:
+
+```sh
+sudo pacman -S just shellcheck
+cargo install --locked cargo-deny
+```
 
 CI runs `just check` on each pull request and each push to `main`. A change to
-only Markdown files or `LICENSE` starts no run. The tests run without a display. The release build takes a
-few minutes because of fat LTO.
+only Markdown files or `LICENSE` starts no run. The tests run without a
+display. The release build takes a few minutes because of fat LTO.
+
+Optional: run `git config core.hooksPath .githooks` to run `just check` before
+each push.
 
 Some behavior needs a real Hyprland session: showing, hiding, focus, and the
 at-rest view. [docs/manual-checks.md](docs/manual-checks.md) lists the checks
@@ -40,10 +49,9 @@ packaging/          release archive script and AUR packages
 ## Pull requests
 
 - Keep one change per pull request.
-- Add a line to the top section of [CHANGELOG.md](CHANGELOG.md) when users will
-  notice the change. Write it for them, not for the code.
-- Keep `sticky-pad-toggle show|hide|toggle` and the window class `sticky-pad`
-  stable. Users' Hyprland configs depend on both.
+- Follow [CODING_STANDARDS.md](CODING_STANDARDS.md). It covers tests, notes on
+  disk, the CHANGELOG, and the stable interface.
+- For a bug fix, include a test that fails without the fix.
 
 ## Releasing
 
@@ -65,10 +73,6 @@ The version lives only in `Cargo.toml`.
    section.
 4. Record the checksums in both PKGBUILDs. On Arch, `packaging/aur/update.sh`
    sets `pkgver`, downloads the release files to record their checksums, and
-   regenerates `.SRCINFO`. It downloads anonymously, so it works only while the
-   repository is public. For 0.1.0 the checksums were recorded by hand from an
-   authenticated download. Run `makepkg -si` in each package directory to test
+   regenerates `.SRCINFO`. Run `makepkg -si` in each package directory to test
    it, then commit the result here.
-5. Publishing to the AUR needs a public repository, so it is pending for now.
-   Once the repository is public, push each `packaging/aur/` directory to its
-   AUR repository.
+5. Push each `packaging/aur/` directory to its AUR repository.

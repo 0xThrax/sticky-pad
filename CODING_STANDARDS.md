@@ -8,6 +8,7 @@
 - `cargo clippy --all-targets --all-features --locked -- -D warnings`. A warning fails the check. There is no `clippy.toml`.
 - `cargo test --locked`. `Cargo.lock` is committed and must stay in step with `Cargo.toml`.
 - `shellcheck` on every shell script in `bin/` and `packaging/`. Add a new script to the `shellcheck` recipe in the `justfile`.
+- `cargo deny` with `deny.toml`: no known vulnerability, no yanked crate, only the allowed licenses, and crates from crates.io only.
 
 ## Dependencies
 
