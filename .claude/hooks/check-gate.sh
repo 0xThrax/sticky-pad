@@ -4,13 +4,19 @@
 # Usage:
 #   check-gate.sh stop       Claude Code Stop hook. Reads the hook JSON on stdin.
 #   check-gate.sh pre-push   git pre-push hook.
-#   check-gate.sh            By hand. Same as stop, with no hook input.
+#   check-gate.sh            By hand. Same as stop, but does not read stdin.
 #
 # The gate fingerprints every change since the default branch, except docs
-# (*.md, LICENSE). No change means no check. In a repo where Markdown is
-# code (dojo: memory and skills), set DOJO_DOCS_FREE=0 to count docs too. A passed fingerprint is recorded,
-# so the same code is never checked twice: a push right after a green turn
-# costs about one second.
+# (*.md, LICENSE), together with the merge base, so a merge of main counts as
+# new code. No change means no check. In a repo where Markdown is code (dojo:
+# memory and skills), set DOJO_DOCS_FREE=0 to count docs too. A passed
+# fingerprint is recorded, so the same code is never checked twice: a push
+# right after a green turn costs about one second.
+#
+# Pre-push checks each pushed commit, from the ref lines git sends on stdin.
+# The check runs on the working tree, so a pushed commit that is not HEAD, or
+# a HEAD with uncommitted code, blocks the push unless that commit already
+# passed.
 #
 # Exit codes: 0 = pass or nothing to check. 2 = fail. For the Stop hook,
 # exit 2 sends stderr back to Claude. For pre-push, any non-zero stops the push.
@@ -22,12 +28,25 @@ set -u
 CHECK_CMD="${DOJO_CHECK:-just check}"
 mode="${1:-stop}"
 
-if [[ "$mode" == "stop" && ! -t 0 ]]; then
+# Read stdin only when the Stop hook calls the gate. A run by hand can have
+# an open stdin that never closes (an agent shell), so a read would hang.
+if [[ "${1:-}" == "stop" && ! -t 0 ]]; then
   input="$(cat)"
   active="$(printf '%s' "$input" | jq -r '.stop_hook_active // false' 2>/dev/null || echo false)"
   # A second stop in a row: do not block again, so the turn cannot loop.
   # The pre-push gate still catches a failing change.
   [[ "$active" == "true" ]] && exit 0
+fi
+
+# git gives a pre-push hook one line per ref:
+# <local ref> <local sha> <remote ref> <remote sha>. A run by hand has none.
+pushed=()
+if [[ "$mode" == "pre-push" && ! -t 0 ]]; then
+  while read -r -t 5 local_ref local_sha _ _; do
+    # An all-zero sha deletes the remote ref: nothing to check.
+    [[ -z "${local_sha:-}" || "$local_sha" =~ ^0+$ ]] && continue
+    pushed+=("$local_sha ${local_ref#refs/heads/}")
+  done
 fi
 
 cd "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || echo .)}" || exit 0
@@ -46,7 +65,6 @@ if [[ -z "$default" ]]; then
   done
 fi
 [[ -n "$default" ]] || exit 0
-base="$(git merge-base HEAD "$default" 2>/dev/null)" || exit 0
 
 if [[ "${DOJO_DOCS_FREE:-1}" == "0" ]]; then
   paths=(.)
@@ -58,42 +76,69 @@ hash() { sha1sum | cut -d' ' -f1; }
 # cannot change the fingerprint of the same code.
 gdiff() { git diff --no-ext-diff --no-color --no-prefix --no-renames "$@"; }
 empty="$(printf '' | hash)"
+stamps="$(git rev-parse --git-common-dir)/dojo-check-passed"
 
-# The fingerprint of the working tree, and of the committed state only.
-# On a clean tree the two are the same, so a stop pass also covers the push.
+# fingerprint <base> <diff hash>: the key a pass is recorded under.
+fingerprint() { printf '%s %s\n' "$1" "$2" | hash; }
+passed() { grep -qx "$1" "$stamps" 2>/dev/null; }
+record() {
+  { tail -n 19 "$stamps" 2>/dev/null; echo "$1"; } >"$stamps.tmp" && mv "$stamps.tmp" "$stamps"
+}
+run_check() {
+  local tool="${CHECK_CMD%% *}"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "'$tool' is not installed, so '$CHECK_CMD' cannot run. Install it, then try again." >&2
+    return 2
+  fi
+  if bash -c "$CHECK_CMD" 1>&2; then
+    return 0
+  fi
+  echo "'$CHECK_CMD' failed. Fix the errors above, then try again." >&2
+  return 2
+}
+
+head="$(git rev-parse HEAD)"
+head_base="$(git merge-base HEAD "$default" 2>/dev/null)" || exit 0
+# The diff of the working tree, and of the committed state only. On a clean
+# tree the two are the same, so a stop pass also covers the push.
 work="$({
-  gdiff "$base" -- "${paths[@]}"
+  gdiff "$head_base" -- "${paths[@]}"
   git ls-files --others --exclude-standard -z -- "${paths[@]}" | xargs -0r cat
 } | hash)"
-committed="$(gdiff "$base" HEAD -- "${paths[@]}" | hash)"
 
-if [[ "$mode" == "pre-push" ]]; then
-  fingerprint="$committed"
-else
-  fingerprint="$work"
-fi
-[[ "$fingerprint" == "$empty" ]] && exit 0
-
-stamps="$(git rev-parse --git-common-dir)/dojo-check-passed"
-grep -qx "$fingerprint" "$stamps" 2>/dev/null && exit 0
-
-tool="${CHECK_CMD%% *}"
-if ! command -v "$tool" >/dev/null 2>&1; then
-  echo "'$tool' is not installed, so '$CHECK_CMD' cannot run. Install it, then try again." >&2
-  exit 2
-fi
-
-if [[ "$mode" == "pre-push" && "$work" != "$committed" ]]; then
-  echo "Note: uncommitted changes are in the tree. The check runs on the tree, not only on the pushed commits." >&2
-fi
-
-if bash -c "$CHECK_CMD" 1>&2; then
-  # Record the pass only when the checked tree is the fingerprinted state.
-  if [[ "$mode" != "pre-push" || "$work" == "$committed" ]]; then
-    { tail -n 19 "$stamps" 2>/dev/null; echo "$fingerprint"; } >"$stamps.tmp" && mv "$stamps.tmp" "$stamps"
-  fi
+if [[ "$mode" != "pre-push" ]]; then
+  [[ "$work" == "$empty" ]] && exit 0
+  key="$(fingerprint "$head_base" "$work")"
+  passed "$key" && exit 0
+  run_check || exit 2
+  record "$key"
   exit 0
 fi
 
-echo "'$CHECK_CMD' failed. Fix the errors above, then try again." >&2
-exit 2
+((${#pushed[@]})) || pushed=("$head HEAD")
+status=0
+for entry in "${pushed[@]}"; do
+  sha="${entry%% *}"
+  name="${entry#* }"
+  base="$(git merge-base "$sha" "$default" 2>/dev/null)" || continue
+  committed="$(gdiff "$base" "$sha" -- "${paths[@]}" | hash)"
+  [[ "$committed" == "$empty" ]] && continue
+  key="$(fingerprint "$base" "$committed")"
+  passed "$key" && continue
+  if [[ "$sha" != "$head" ]]; then
+    echo "The push includes $name, which is not checked out and has not passed '$CHECK_CMD'. Check it out, let the check pass, then push again." >&2
+    status=2
+    continue
+  fi
+  if [[ "$work" != "$committed" ]]; then
+    echo "Uncommitted code changes are in the tree, so '$CHECK_CMD' would not test the pushed commits. Commit or stash them, then push again." >&2
+    status=2
+    continue
+  fi
+  if run_check; then
+    record "$key"
+  else
+    status=2
+  fi
+done
+exit "$status"
