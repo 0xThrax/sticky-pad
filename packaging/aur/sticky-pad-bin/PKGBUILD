@@ -2,7 +2,7 @@
 
 pkgname=sticky-pad-bin
 _pkgname=sticky-pad
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Resident Markdown sticky note for Hyprland (prebuilt binary)'
 # aarch64 returns once a release ships an aarch64 archive.
@@ -21,7 +21,7 @@ conflicts=("$_pkgname")
 # The release binary is already stripped.
 options=('!strip' '!debug')
 source_x86_64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-x86_64-linux.tar.gz")
-sha256sums_x86_64=('dc9a0089b010770264392a85388a15f9532f22efbe81f948a879f68c8c4c6db4')
+sha256sums_x86_64=('ccad2bf8a120426f9e54405948df6dfe1f4ce562b10c10e00954cdb2465af759')
 
 package() {
   cd "$_pkgname-$pkgver-$CARCH-linux"
