@@ -5,6 +5,8 @@ written only in `Cargo.toml`, and a release tag must match it.
 
 ## Unreleased
 
+## 0.2.0
+
 - The AUR packages list `uwsm` as optional. Without it, `sticky-pad-toggle`
   starts the pad directly.
 - The release archive and the AUR packages include `docs/`, so the links in
