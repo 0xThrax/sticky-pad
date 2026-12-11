@@ -1,7 +1,7 @@
 # Maintainer: Thrax <https://github.com/0xThrax>
 
 pkgname=sticky-pad
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Resident Markdown sticky note for Hyprland, built from source (688 crates, about 1.8 GB of build space)'
 arch=('x86_64' 'aarch64')
@@ -20,7 +20,7 @@ makedepends=(rust git fontconfig)
 # LTO and strips the binary, so a split debug package would be empty.
 options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('7bc0cfd2d65f36e91639a04212d2479dc2398d3a3d823105e724bcf64630ac71')
+sha256sums=('a2adef5db74de2e9e851a015058d1368827a5fa648748f899e16391501a4d3e2')
 
 prepare() {
   cd "$pkgname-$pkgver"

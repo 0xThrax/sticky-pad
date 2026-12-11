@@ -1,6 +1,6 @@
 pkgbase = sticky-pad-bin
 	pkgdesc = Resident Markdown sticky note for Hyprland (prebuilt binary)
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/0xThrax/sticky-pad
 	arch = x86_64
@@ -18,11 +18,11 @@ pkgbase = sticky-pad-bin
 	depends = hyprland
 	depends = jq
 	optdepends = uwsm: start the pad as a session app
-	provides = sticky-pad=0.1.0
+	provides = sticky-pad=0.2.0
 	conflicts = sticky-pad
 	options = !strip
 	options = !debug
-	source_x86_64 = https://github.com/0xThrax/sticky-pad/releases/download/v0.1.0/sticky-pad-0.1.0-x86_64-linux.tar.gz
-	sha256sums_x86_64 = dc9a0089b010770264392a85388a15f9532f22efbe81f948a879f68c8c4c6db4
+	source_x86_64 = https://github.com/0xThrax/sticky-pad/releases/download/v0.2.0/sticky-pad-0.2.0-x86_64-linux.tar.gz
+	sha256sums_x86_64 = ccad2bf8a120426f9e54405948df6dfe1f4ce562b10c10e00954cdb2465af759
 
 pkgname = sticky-pad-bin
