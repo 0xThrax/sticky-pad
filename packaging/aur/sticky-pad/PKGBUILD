@@ -32,6 +32,9 @@ build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # Generated code (html5ever's rules.rs) puts the build path into the
+  # binary. Remap it, so the package holds no reference to $srcdir.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build"
   cargo build --frozen --release
 }
 
