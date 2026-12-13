@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/at-rest.png" width="760" alt="Sticky Pad at rest, showing a note with a heading, a checklist, a highlight, and inline code">
+  <img src="docs/images/demo.gif" width="640" alt="Sticky Pad demo: Super+N shows the pad, a Markdown checklist and two arithmetic lines are typed, Esc hides the pad, Super+N shows the same note, and a click away shows the rendered note">
 </p>
 
 Sticky Pad is one small window that stays in memory. It appears at once when
